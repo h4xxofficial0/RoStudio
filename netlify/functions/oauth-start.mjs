@@ -1,0 +1,20 @@
+import { getStore } from "@netlify/blobs";
+import { randomBytes, createHash } from "node:crypto";
+const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
+const rand = (n=32) => randomBytes(n).toString("base64url");
+const b64url = b => Buffer.from(b).toString("base64url");
+export default async (req) => {
+  const clientId = process.env.ROBLOX_CLIENT_ID;
+  const redirect = process.env.ROBLOX_REDIRECT_URI;
+  if (!clientId || !redirect) return new Response("OAuth env belum lengkap.", { status: 500 });
+  const state = rand(24), verifier = rand(48), nonce = rand(24);
+  const challenge = b64url(createHash("sha256").update(verifier).digest());
+  await store().setJSON(`oauth:${state}`, { verifier, nonce, createdAt: Date.now() });
+  const u = new URL("https://apis.roblox.com/oauth/v1/authorize");
+  u.searchParams.set("client_id", clientId); u.searchParams.set("redirect_uri", redirect);
+  u.searchParams.set("scope", process.env.ROBLOX_OAUTH_SCOPES || "openid profile");
+  u.searchParams.set("response_type", "code"); u.searchParams.set("state", state);
+  u.searchParams.set("nonce", nonce); u.searchParams.set("code_challenge", challenge);
+  u.searchParams.set("code_challenge_method", "S256"); u.searchParams.set("prompt", "select_account consent");
+  return Response.redirect(u.toString(), 302);
+};
