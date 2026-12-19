@@ -1,0 +1,1495 @@
+// ============================================================
+// RoStudio API v4.3.0
+//  - API Key Roblox per-user (encrypted di Netlify Blob)
+//  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
+//  - hasil tool bridge dikembalikan ke AI
+//  - tool makro, review scene, skill registry
+// ============================================================
+import { getStore } from "@netlify/blobs";
+import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
+
+const VERSION = "4.3.0";
+const PROTOCOL = "2025-03-26";
+const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
+const enc = (s) => encodeURIComponent(String(s));
+const rand = (n = 32) => randomBytes(n).toString("base64url");
+const newCode = () => "rs_" + rand(73).slice(0, 97);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const httpErr = (status, message) => Object.assign(new Error(message), { status });
+
+function cors() {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type,authorization,mcp-session-id,mcp-protocol-version,accept"
+  };
+}
+const json = (d, s = 200, e = {}) => new Response(JSON.stringify(d), {
+  status: s,
+  headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...cors(), ...e }
+});
+async function body(req, max = 262144) {
+  let t = "";
+  try { t = await req.text(); } catch { return {}; }
+  if (t.length > max) throw httpErr(413, "Body terlalu besar.");
+  try { return t ? JSON.parse(t) : {}; } catch { return {}; }
+}
+function bearer(req) { return (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim(); }
+function eq(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+function clientIp(req) {
+  return String(req.headers.get("x-nf-client-connection-ip") || req.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
+}
+async function rateLimit(req, bucket, max, windowMs) {
+  const key = `rl:${bucket}:${Math.floor(Date.now() / windowMs)}:${clientIp(req)}`;
+  const cur = await store().get(key, { type: "json" });
+  const n = (cur?.n || 0) + 1;
+  if (n > max) throw httpErr(429, "Terlalu banyak permintaan. Coba lagi nanti.");
+  await store().setJSON(key, { n });
+}
+
+function encrypt(value) {
+  const raw = process.env.TOKEN_ENCRYPTION_KEY || "";
+  const key = Buffer.from(raw, "base64");
+  if (key.length !== 32) throw new Error("TOKEN_ENCRYPTION_KEY harus base64 dari 32 byte.");
+  const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+  return { iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") };
+}
+function decrypt(encObj) {
+  const raw = process.env.TOKEN_ENCRYPTION_KEY || "";
+  const key = Buffer.from(raw, "base64");
+  if (key.length !== 32) throw new Error("TOKEN_ENCRYPTION_KEY harus base64 dari 32 byte.");
+  const iv = Buffer.from(encObj.iv, "base64");
+  const tag = Buffer.from(encObj.tag, "base64");
+  const data = Buffer.from(encObj.data, "base64");
+  const d = createDecipheriv("aes-256-gcm", key, iv);
+  d.setAuthTag(tag);
+  const out = Buffer.concat([d.update(data), d.final()]);
+  return JSON.parse(out.toString("utf8"));
+}
+
+async function session(req, pathToken = "") {
+  const token = pathToken || bearer(req);
+  if (!token) throw new Error("Bearer token diperlukan.");
+  const s = await store().get(`mcp:${token}`, { type: "json" });
+  if (!s || s.revoked) throw new Error("Token tidak valid atau sudah dicabut.");
+  if (pathToken && s.tunnel !== true) throw new Error("Tunnel mati. Tekan Start Tunnel di aplikasi RoStudio.");
+  return { token, data: s };
+}
+
+async function getApiKey(sess) {
+  const encKey = await store().get(`apikey:${sess.data.deviceId}`, { type: "json" });
+  if (!encKey) throw new Error("API Key Roblox belum di-set. Buka Settings → Publish → paste API Key kamu (scope universe-places write).");
+  return decrypt(encKey).key;
+}
+
+async function robloxWithKey(key, path, init = {}) {
+  const r = await fetch(`https://apis.roblox.com${path}`, {
+    method: init.method || "GET",
+    headers: { "x-api-key": key, "content-type": "application/json", ...(init.headers || {}) },
+    body: init.body
+  });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`Roblox API ${r.status}: ${t.slice(0, 900)}`);
+  return t ? JSON.parse(t) : {};
+}
+
+// ============================================================
+// SKILL REGISTRY
+// ============================================================
+const CONVENTIONS = [
+  "KONVENSI (selalu berlaku)",
+  "- Satuan stud. Sumbu Y = atas. Permukaan tanah (atas baseplate) ada di y=0.",
+  "- position = titik tengah part. size = panjang X, tinggi Y, lebar Z.",
+  "- Part yang berdiri di tanah: position.y = size.y / 2.",
+  "- Depan = -Z, kanan = +X. rotation dalam derajat (x,y,z).",
+  "- Cylinder berporos X: size = panjang(X), diameter(Y), diameter(Z). Agar berdiri tegak pakai rotation 0,0,90 dengan size = tinggi,diameter,diameter. Roda mobil: tanpa rotasi, size 1,2,2.",
+  "- Wedge: sisi tegak di +Z, permukaan miring turun ke -Z.",
+  "- Ball: pakai angka sama di ketiga sumbu.",
+  "- Beri nama unik dan deskriptif (Wall_Front, Roof_Main). Nama dipakai untuk update/delete.",
+  "- Maksimal 500 part per panggilan batch. Pakai tool studio_build_* kalau ada.",
+  "- Warna BrickColor valid: Bright blue, Bright red, Bright green, Bright yellow, White, Black, Medium stone grey, Dark stone grey, Reddish brown, Cyan, Light blue, Gold, Silver, dll.",
+  "- Material: Plastic, Neon, Glass, Metal, Wood, Concrete, Grass, Ice."
+].join("\n");
+
+const SKILLS = {
+  conventions: { title: "Konvensi koordinat, ukuran, warna", body: CONVENTIONS },
+  workflow: {
+    title: "Alur kerja membangun scene",
+    body: [
+      "ALUR KERJA",
+      "1. studio_get_skill(conventions) lalu skill topik (house, city, vehicle, obby, gui, scripting, lighting).",
+      "2. studio_status untuk memastikan app terhubung.",
+      "3. Bangun dengan tool makro (studio_build_house, studio_build_tree, studio_build_stairs, studio_build_fence, studio_build_road) atau studio_batch_parts.",
+      "4. studio_review_scene, perbaiki temuan.",
+      "5. Tambahkan studio_create_light, studio_set_lighting, script/remote/GUI bila diminta.",
+      "6. studio_get_stats untuk ringkasan akhir.",
+      "7. Untuk simpan versi: studio_save_version (nama + tanggal), lalu studio_publish_saved untuk publish ke Published."
+    ].join("\n")
+  },
+  house: {
+    title: "Rumah",
+    body: [
+      "RUMAH",
+      "- Gunakan studio_build_house (width, depth, height, wallColor, roofColor).",
+      "- Ukuran nyaman: 32x28 dan tinggi 14. Lebar pintu 6, tinggi 10.",
+      "- Warna serasi: White + Medium stone grey + Bright red (atap).",
+      "- Tambah pagar (studio_build_fence) dan pohon (studio_build_tree) di sekeliling.",
+      "- Lampu: studio_create_light di dekat pintu."
+    ].join("\n")
+  },
+  city: {
+    title: "Kota",
+    body: [
+      "KOTA",
+      "- Jalan (studio_build_road) membentuk grid, blok 60-80 stud.",
+      "- Gedung Block 12x(12..40)x12 warna Medium/Dark stone grey, variasikan tinggi.",
+      "- Trotoar tinggi 0.4 selebar 4 di tepi jalan.",
+      "- Pohon tiap 15-20 stud, lampu jalan Cylinder + Ball Neon kuning."
+    ].join("\n")
+  },
+  vehicle: {
+    title: "Kendaraan",
+    body: [
+      "KENDARAAN",
+      "- Body 6x2x12 di y=3, Cabin 5x2x6 di y=4.8, Windshield 4.5x1.8x0.3 transparency 0.5.",
+      "- 4 roda Cylinder size 1,2,2 (tanpa rotasi) di x=+-3, y=2, z=+-4.",
+      "- Lampu depan kuning 1x0.8x0.3.",
+      "- Kelompokkan dengan studio_group_parts."
+    ].join("\n")
+  },
+  obby: {
+    title: "Obby (parkour)",
+    body: [
+      "OBBY",
+      "- Start 12x1x12, platform 4-8 stud, lompat maksimal 8 stud datar / 3 stud naik.",
+      "- Kill brick Bright red + atribut KillBrick=true + Script.",
+      "- Checkpoint SpawnLocation tiap 8-10 platform.",
+      "- Finish Bright green + Script debounce."
+    ].join("\n")
+  },
+  gui: {
+    title: "GUI",
+    body: [
+      "GUI",
+      "- ScreenGui -> Frame -> TextLabel/TextButton.",
+      "- UDim2 {scale,offset},{scale,offset}, mis. {0,200},{0,80}.",
+      "- Gaya: #141821 background, #ffffff teks, #3b7cff aksen.",
+      "- Aksi penting lewat RemoteEvent, validasi di server."
+    ].join("\n")
+  },
+  scripting: {
+    title: "Scripting Luau yang aman",
+    body: [
+      "SCRIPTING",
+      "- Script di ServerScriptService, LocalScript di StarterPlayerScripts/StarterGui, ModuleScript di ReplicatedStorage.",
+      "- Validasi semua RemoteEvent di server.",
+      "- Pakai task.wait()/task.spawn(), bukan wait()/spawn().",
+      "- DataStore: pcall, simpan saat PlayerRemoving + game:BindToClose, maks 1 write/6 detik per key."
+    ].join("\n")
+  },
+  lighting: {
+    title: "Lighting dan suasana",
+    body: [
+      "LIGHTING",
+      "- studio_set_lighting: siang clockTime 14, senja 18, malam 0.",
+      "- PointLight brightness 2-3 range 16-24, warna hangat #ffd9a0.",
+      "- Part Neon + PointLight warna sama = efek menyala."
+    ].join("\n")
+  }
+};
+
+// ===== SKILL PRO =====
+Object.assign(SKILLS, {
+  quality: { title: "Standar kualitas (baca sebelum selesai)", body: String.raw`STANDAR KUALITAS
+- Rencanakan dulu: tema, palet 3-4 warna, ukuran area, daftar Model.
+- Satu benda = satu Model (studio_create_model, nama jelas: House_A, Tree_01). Jangan sebar part lepas di Workspace.
+- Skala karakter: tinggi 5 stud. Pintu min 6x8, anak tangga naik 1, tembok tebal 1.
+- Beri detail: alas, bingkai, list atap, lampu. Hindari kotak polos.
+- Tidak boleh ada part melayang atau tumpang tindih di bidang yang sama (z-fighting).
+- Scene wajib punya SpawnLocation.
+- Akhiri dengan studio_review_scene, perbaiki, lalu studio_export_file (nama + deskripsi).` },
+  interior: { title: "Interior ruangan", body: String.raw`INTERIOR
+- Lantai Wood, tembok terang, plafon di y=14.
+- Meja: top 6x0.5x4 di y=3, 4 kaki 0.5x2.75x0.5. Kursi: dudukan y=2, sandaran tinggi 2.5.
+- Kasur 6x1.5x9 + bantal putih. Rak 6x8x1.5 dengan 3 papan.
+- Sisakan jalan min 4 stud. Lampu plafon Neon + PointLight #ffd9a0.` },
+  nature: { title: "Alam dan peta", body: String.raw`ALAM
+- Tanah Grass besar, jalur Sand yellow berkelok, air Glass Cyan transparency 0.4.
+- Batu: 3-5 Block Concrete dengan rotasi dan ukuran acak.
+- Pohon berkelompok 3-5, tinggi bervariasi, jarak tidak seragam.
+- Maks sekitar 1500 part supaya ringan di HP.` },
+  leaderboard: { title: "Script: leaderstats + DataStore", body: String.raw`Script di ServerScriptService:
+local Players = game:GetService("Players")
+local store = game:GetService("DataStoreService"):GetDataStore("Coins_v1")
+local loaded = {}
+local function save(plr)
+  if not loaded[plr] then return end
+  local ok, err = pcall(store.SetAsync, store, "u" .. plr.UserId, plr.leaderstats.Coins.Value)
+  if not ok then warn(err) end
+end
+local function setup(plr)
+  local ls = Instance.new("Folder"); ls.Name = "leaderstats"
+  local coins = Instance.new("IntValue"); coins.Name = "Coins"; coins.Parent = ls
+  ls.Parent = plr
+  local ok, value = pcall(store.GetAsync, store, "u" .. plr.UserId)
+  if ok then coins.Value = value or 0; loaded[plr] = true end
+end
+Players.PlayerAdded:Connect(setup)
+for _, p in Players:GetPlayers() do task.spawn(setup, p) end
+Players.PlayerRemoving:Connect(function(p) save(p); loaded[p] = nil end)
+game:BindToClose(function() for _, p in Players:GetPlayers() do save(p) end end)` },
+  obby_script: { title: "Script: kill brick dan koin", body: String.raw`Script di ServerScriptService. Nama part diawali Kill_ atau Coin_.
+local Players = game:GetService("Players")
+for _, part in workspace:GetDescendants() do
+  if part:IsA("BasePart") then
+    if part.Name:match("^Kill_") then
+      part.Touched:Connect(function(hit)
+        local hum = hit.Parent:FindFirstChildOfClass("Humanoid")
+        if hum then hum.Health = 0 end
+      end)
+    elseif part.Name:match("^Coin_") then
+      local taken = false
+      part.Touched:Connect(function(hit)
+        local plr = Players:GetPlayerFromCharacter(hit.Parent)
+        local ls = plr and plr:FindFirstChild("leaderstats")
+        if not ls or taken then return end
+        taken = true; part.Transparency = 1
+        ls.Coins.Value += 1
+        task.wait(10)
+        taken = false; part.Transparency = 0
+      end)
+    end
+  end
+end` },
+  sprint_ui: { title: "Script: tombol lari (HP + PC)", body: String.raw`LocalScript di StarterPlayerScripts. GUI dibuat lewat script supaya ikut ter-export.
+local plr = game:GetService("Players").LocalPlayer
+local CAS = game:GetService("ContextActionService")
+CAS:BindAction("Sprint", function(_, state)
+  local char = plr.Character
+  local hum = char and char:FindFirstChildOfClass("Humanoid")
+  if hum then hum.WalkSpeed = state == Enum.UserInputState.Begin and 28 or 16 end
+  return Enum.ContextActionResult.Pass
+end, true, Enum.KeyCode.LeftShift)
+CAS:SetTitle("Sprint", "Lari")` },
+  monster: { title: "Script: monster pengejar", body: String.raw`Monster = Model berisi HumanoidRootPart, Humanoid, part ter-weld dan TIDAK Anchored.
+Scene dari app semuanya Anchored dan tanpa Humanoid, jadi rakit monster lewat script:
+local Players = game:GetService("Players")
+local model = Instance.new("Model"); model.Name = "Stalker"
+local root = Instance.new("Part"); root.Name = "HumanoidRootPart"; root.Size = Vector3.new(2, 5, 2)
+root.Position = Vector3.new(0, 10, 40); root.Color = Color3.new(0.1, 0.1, 0.1); root.Parent = model
+local hum = Instance.new("Humanoid"); hum.RequiresNeck = false; hum.HipHeight = 0.5; hum.WalkSpeed = 13; hum.Parent = model
+model.PrimaryPart = root; model.Parent = workspace
+root:SetNetworkOwner(nil)
+local lastHit = 0
+while hum.Health > 0 do
+  local best, dist = nil, 80
+  for _, p in Players:GetPlayers() do
+    local c = p.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    if h and r and h.Health > 0 then
+      local d = (r.Position - root.Position).Magnitude
+      if d < dist then best, dist = c, d end
+    end
+  end
+  if best then
+    hum:MoveTo(best.HumanoidRootPart.Position)
+    if dist < 5 and os.clock() - lastHit > 1.2 then
+      lastHit = os.clock(); best.Humanoid:TakeDamage(20)
+    end
+  end
+  task.wait(0.2)
+end` }
+});
+SKILLS.gui.body += "\n- Export/publish dari app belum membawa objek GUI: buat GUI lewat LocalScript (Instance.new).";
+SKILLS.obby.body = SKILLS.obby.body.replace("atribut KillBrick=true + Script", "nama diawali Kill_ + skill obby_script");
+SKILLS.workflow.body += "\n8. Sebelum selesai cek skill quality. Simpan hasil dengan studio_export_file.";
+
+// ============================================================
+function guardRemote(src) {
+  if (/Instance\.new\(\s*["']Remote(Event|Function)["']/.test(String(src || ""))) {
+    throw new Error('Script TIDAK boleh membuat Remote dengan Instance.new. Panggil studio_create_remote (name, type, parent) dulu, lalu di script pakai ReplicatedStorage:WaitForChild("NamaRemote").');
+  }
+}
+
+// SKILL PLAY
+Object.assign(SKILLS, {
+  play_test: { title: "Agar script jalan di tombol Play app", body: `Play app memakai tiruan Roblox (Lua 5.3), bukan Luau asli.
+Didukung: part (Position, CFrame.Position, Color, Transparency, CanCollide, Touched, Destroy), leaderstats, Humanoid (Health, WalkSpeed, JumpPower, TakeDamage), task.wait/spawn/delay, RunService.Heartbeat, ContextActionService, DataStore (sementara), +=, for in tanpa ipairs.
+GUI didukung: ScreenGui, Frame, TextButton, TextLabel, UICorner, UIStroke (Size/Position/Color/Text/Visible, Activated). Remote dan Tween properti (instan di akhir durasi) didukung.
+Belum: Raycast, ImageLabel gambar, ScrollingFrame, continue, type annotation, fisika, model buatan script tidak terlihat.
+Tetap tes di Roblox asli sebelum rilis.` },
+  door: { title: "Script: pintu otomatis", body: `Script di ServerScriptService. Part pintu bernama Door.
+local door = workspace:FindFirstChild("Door", true)
+local busy = false
+door.Touched:Connect(function(hit)
+  if busy or not hit.Parent:FindFirstChildOfClass("Humanoid") then return end
+  busy = true
+  door.Transparency = 0.7; door.CanCollide = false
+  task.wait(3)
+  door.Transparency = 0; door.CanCollide = true
+  busy = false
+end)` }
+});
+
+Object.assign(SKILLS, {
+  remotes: { title: "Remote: buat sebagai objek, bukan lewat script", body: `ATURAN: RemoteEvent/RemoteFunction dibuat dengan tool studio_create_remote (muncul di ReplicatedStorage), BUKAN Instance.new di script. Server menolak script yang membuatnya.
+Urutan: 1) studio_create_remote name="BuyItem" type="RemoteEvent" 2) studio_create_script (Script) 3) studio_create_script (LocalScript).
+Server (ServerScriptService):
+local remote = game:GetService("ReplicatedStorage"):WaitForChild("BuyItem")
+remote.OnServerEvent:Connect(function(player, itemName)
+  if typeof(itemName) ~= "string" then return end -- selalu validasi input client
+  print(player.Name, "beli", itemName)
+end)
+Client (StarterPlayerScripts, LocalScript):
+local remote = game:GetService("ReplicatedStorage"):WaitForChild("BuyItem")
+remote:FireServer("Pedang")
+Server ke client: remote:FireClient(player, data) atau remote:FireAllClients(data); client menerima lewat remote.OnClientEvent.
+RemoteFunction: remote.OnServerInvoke = function(player, x) return x * 2 end; client: remote:InvokeServer(5).
+Jangan percaya data dari client: validasi tipe, batas, dan cooldown di server.` }
+});
+SKILLS.scripting.body += "\n- Remote dibuat dengan studio_create_remote, bukan Instance.new. Lihat skill remotes.";
+SKILLS.workflow.body += "\n9. Butuh komunikasi client-server? Buat remote dengan studio_create_remote dulu, baru script.";
+
+Object.assign(SKILLS, {
+  animation: { title: "Animasi part (pintu, lift, baling-baling)", body: `Pakai studio_create_animation, JANGAN menulis TweenService manual.
+Contoh pintu geser: part "Door", keys=[{"t":0,"pos":[0,5,0]},{"t":2,"pos":[8,5,0]},{"t":4,"pos":[0,5,0]}], loop=true.
+Rotasi: isi rot dalam derajat, mis. baling-baling [0,0,0] -> [0,180,0] -> [0,360,0].
+Hasilnya Script Anim_<part>; user bisa Anim Preview di app. Part harus anchored (default) agar tween mulus.
+Durasi 1-4 detik per segmen, easing Sine sudah otomatis.` },
+  pro: { title: "Cara kerja pro (baca pertama untuk build besar)", body: `1) studio_get_skill quality  2) rancang Model dan palet  3) bangun per Model dengan studio_create_model / macro  4) pakai studio_set_anchored untuk part fisika  5) remote lewat studio_create_remote  6) animasi lewat studio_create_animation  7) studio_review_scene lalu perbaiki  8) studio_export_file dengan nama dan deskripsi jelas.
+Satu perintah user besar = pecah jadi 3-6 langkah, jelaskan singkat apa yang dibuat tiap langkah.` }
+});
+
+Object.assign(SKILLS, {
+  pro_designer: { title: "Pro designer: peta dan level yang enak dilihat", body: String.raw`PRINSIP DESAIN
+- Komposisi: 1 titik fokus (landmark besar), 3 lapis (depan: detail kecil, tengah: bangunan, belakang: siluet jauh). Jangan datar.
+- Palet: 60% warna dasar netral, 30% warna sekunder, 10% aksen terang (neon/kuning). Maks 4 warna per area.
+- Bentuk: variasikan tinggi bangunan, tambahkan atap miring (Wedge), tiang, bingkai 0.5 stud, list pinggir.
+- Material: campur 2-3 (Concrete, Wood, Metal, Neon). Lampu = Neon + PointLight.
+- Skala: karakter 5 stud. Pintu 6x8, jalan min 12 lebar, jarak antar-bangunan min 15.
+- Petunjuk jalur: pakai cahaya, warna aksen, dan garis jalan supaya pemain tahu arah.
+- Kekacauan terkontrol: batu/pohon/kotak acak boleh, tapi jaga ruang jalan bersih.
+- Ritme: selang-seling ruang sempit dan lapang; beri titik istirahat setiap 30-40 detik jalan.
+Selalu bangun per Model, nama jelas, lalu studio_review_scene.` },
+  modern_ui: { title: "UI modern lewat LocalScript (GUI tidak ikut ter-export dari app)", body: String.raw`UI dibuat dengan LocalScript di StarterPlayer, bukan objek GUI di app.
+Gaya modern: sudut bulat (UICorner 12-16), garis tipis (UIStroke 1px transparan), gradasi halus, padding 12, font GothamBold judul / Gotham isi, kontras tinggi, animasi Tween 0.2 detik.
+Skala: pakai Scale + UIAspectRatioConstraint, bukan pixel tetap; sisakan safe area atas 40px untuk HP.
+Contoh tombol:
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local gui = Instance.new("ScreenGui")
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = false
+gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.fromScale(0.22, 0.08)
+btn.Position = UDim2.fromScale(0.74, 0.88)
+btn.BackgroundColor3 = Color3.fromRGB(59, 124, 255)
+btn.Text = "Mulai"
+btn.Font = Enum.Font.GothamBold
+btn.TextScaled = true
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.AutoButtonColor = false
+btn.Parent = gui
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 14)
+corner.Parent = btn
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 255, 255)
+stroke.Transparency = 0.8
+stroke.Parent = btn
+btn.MouseEnter:Connect(function()
+  TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(90, 150, 255)}):Play()
+end)
+btn.MouseLeave:Connect(function()
+  TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(59, 124, 255)}):Play()
+end)
+btn.Activated:Connect(function() print("klik") end)
+Gunakan Activated (bukan MouseButton1Click) supaya jalan di HP dan PC.` },
+  pro_script: { title: "Pro script: arsitektur Luau yang rapi dan aman", body: String.raw`ATURAN PRO
+1. Satu tanggung jawab per script. Logika bersama = ModuleScript di ReplicatedStorage (client+server) atau ServerStorage (server saja).
+2. Server otoritatif: client hanya meminta, server memvalidasi tipe, jarak, cooldown, kepemilikan. Jangan percaya argumen Remote.
+3. Remote dibuat dengan studio_create_remote, bukan Instance.new. Pakai WaitForChild.
+4. DataStore selalu dibungkus pcall + retry 3x dengan task.wait(1); simpan saat PlayerRemoving dan BindToClose.
+5. Pakai task.wait/task.spawn/task.delay, bukan wait/spawn. Hindari loop tanpa yield.
+6. Bersihkan koneksi: simpan hasil :Connect lalu :Disconnect saat objek dihapus; pakai Debris untuk objek sementara.
+7. Nama jelas, konstanta di atas file, komentar singkat hanya untuk bagian tidak jelas.
+Pola ModuleScript:
+local Config = {}
+Config.WalkSpeed = 16
+Config.Cooldown = 0.5
+function Config.clamp(n, a, b)
+  return math.max(a, math.min(b, n))
+end
+return Config
+Pola validasi + cooldown (server):
+local last = {}
+remote.OnServerEvent:Connect(function(player, amount)
+  if typeof(amount) ~= "number" or amount ~= amount then return end
+  local now = os.clock()
+  if last[player] and now - last[player] < 0.5 then return end
+  last[player] = now
+  amount = math.clamp(math.floor(amount), 1, 10)
+  print(player.Name, amount)
+end)
+game:GetService("Players").PlayerRemoving:Connect(function(p) last[p] = nil end)` },
+  combat: { title: "Combat: serangan jarak dekat aman", body: String.raw`Client mengirim niat menyerang, server memutuskan kena atau tidak.
+Server (Script):
+local remote = game:GetService("ReplicatedStorage"):WaitForChild("Attack")
+local lastHit = {}
+remote.OnServerEvent:Connect(function(player)
+  local char = player.Character
+  local root = char and char:FindFirstChild("HumanoidRootPart")
+  if not root then return end
+  if lastHit[player] and os.clock() - lastHit[player] < 0.6 then return end
+  lastHit[player] = os.clock()
+  for _, other in ipairs(game:GetService("Players"):GetPlayers()) do
+    local c = other.Character
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    if other ~= player and hum and r and hum.Health > 0 and (r.Position - root.Position).Magnitude <= 8 then
+      hum:TakeDamage(15)
+    end
+  end
+end)
+Client (LocalScript): panggil remote:FireServer() saat tombol serang ditekan. Jangan kirim damage dari client.` },
+  shop: { title: "Toko dan mata uang yang aman", body: String.raw`Harga HANYA di server.
+Server (Script), remote BuyItem sudah dibuat:
+local ITEMS = {Pedang = 100, Perisai = 150}
+local remote = game:GetService("ReplicatedStorage"):WaitForChild("BuyItem")
+remote.OnServerEvent:Connect(function(player, name)
+  local price = type(name) == "string" and ITEMS[name]
+  local ls = player:FindFirstChild("leaderstats")
+  local coins = ls and ls:FindFirstChild("Coins")
+  if not price or not coins or coins.Value < price then return end
+  coins.Value = coins.Value - price
+  local tool = Instance.new("Tool")
+  tool.Name = name
+  tool.Parent = player.Backpack
+end)
+UI toko dibuat lewat LocalScript (skill modern_ui) yang memanggil remote:FireServer("Pedang").` },
+  tycoon: { title: "Tycoon: dropper, conveyor, uang", body: String.raw`Bangun: Base (Floor), Dropper (Block + Neon), Conveyor (Block panjang), Collector (Block kecil bernama Collector).
+Script server:
+local collector = workspace:FindFirstChild("Collector", true)
+local dropper = workspace:FindFirstChild("Dropper", true)
+task.spawn(function()
+  while true do
+    local ore = Instance.new("Part")
+    ore.Size = Vector3.new(1.5, 1.5, 1.5)
+    ore.Position = dropper.Position - Vector3.new(0, 3, 0)
+    ore.Name = "Ore"
+    ore.Parent = workspace
+    game:GetService("Debris"):AddItem(ore, 15)
+    task.wait(2)
+  end
+end)
+collector.Touched:Connect(function(hit)
+  if hit.Name ~= "Ore" then return end
+  hit:Destroy()
+  for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+    local ls = p:FindFirstChild("leaderstats")
+    if ls then ls.Coins.Value = ls.Coins.Value + 5 end
+  end
+end)
+Dropper dan Collector harus punya nama persis itu. Gunakan skill leaderboard untuk Coins.` },
+  npc_ai: { title: "NPC: patrol dan kejar pemain", body: String.raw`NPC = Model dengan Humanoid + HumanoidRootPart yang TIDAK anchored (rakit lewat script, lihat skill monster).
+Pola: cari pemain terdekat dalam radius, kejar dengan Humanoid:MoveTo; jika tidak ada, patrol antar titik. Jalankan tiap 0.2 detik, bukan tiap frame.
+Gunakan PathfindingService hanya jika ada rintangan:
+local PFS = game:GetService("PathfindingService")
+local path = PFS:CreatePath({AgentRadius = 2, AgentHeight = 5})
+path:ComputeAsync(npcRoot.Position, targetPos)
+if path.Status == Enum.PathStatus.Success then
+  for _, wp in ipairs(path:GetWaypoints()) do
+    hum:MoveTo(wp.Position)
+    hum.MoveToFinished:Wait()
+  end
+end
+Beri cooldown serangan dan jarak serang; damage lewat TakeDamage di server.` },
+  optimization: { title: "Optimasi performa (HP)", body: String.raw`- Total part Workspace di bawah ~3000; gabungkan dekorasi kecil, hindari ribuan part kecil.
+- Part statis: Anchored = true, CanCollide false untuk dekorasi, CanTouch false jika tidak dipakai.
+- Hindari while true tanpa task.wait; gunakan event (Touched, Changed) daripada polling.
+- Satu loop pusat (RunService.Heartbeat) lebih baik daripada puluhan loop terpisah.
+- Transparansi dan ParticleEmitter banyak = berat. Batasi Rate dan Lifetime.
+- Hapus objek sementara dengan Debris:AddItem.
+Jalankan studio_review_scene untuk melihat jumlah part sebelum export.` },
+  sfx_vfx: { title: "Suara dan efek", body: String.raw`Cahaya: PointLight (Brightness 2, Range 16) di dalam part Neon. Api/asap: ParticleEmitter kecil, Rate 10-20.
+Efek ambil koin:
+local function pop(part)
+  local sound = Instance.new("Sound")
+  sound.SoundId = "rbxassetid://9125713501"
+  sound.Volume = 0.6
+  sound.Parent = part
+  sound:Play()
+  game:GetService("Debris"):AddItem(sound, 2)
+end
+Ganti SoundId dengan ID audio milik/diizinkan untuk game. Jangan memakai aset yang tidak dipastikan ID-nya.` }
+});
+SKILLS.workflow.body += "\n10. Untuk hasil pro baca skill: pro, pro_designer, pro_script, modern_ui sesuai kebutuhan.";
+
+// TOOL MAKRO
+// ============================================================
+const f2 = (n) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : 0);
+const num = (v, d = 0) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) ? d : Number(v));
+const clampN = (v, lo, hi, d) => Math.min(hi, Math.max(lo, num(v, d)));
+function mk(name, shape, size, pos, color, o = {}) {
+  return {
+    name, shape,
+    size: size.map(f2).join(","),
+    position: pos.map(f2).join(","),
+    rotation: (o.rot || [0, 0, 0]).map(f2).join(","),
+    color: String(color || "Medium stone grey"),
+    transparency: o.tr || 0,
+    material: o.material || "Plastic",
+    anchored: true,
+    canCollide: o.canCollide !== false,
+    parent: "Workspace"
+  };
+}
+
+function buildHouse(a) {
+  const cx = num(a.x), cz = num(a.z);
+  const w = clampN(a.width, 12, 120, 32), d = clampN(a.depth, 12, 120, 28), h = clampN(a.height, 6, 40, 14);
+  const nm = String(a.name || "House");
+  const wall = a.wallColor || "White", roof = a.roofColor || "Bright red", floor = a.floorColor || "Medium stone grey";
+  const t = 1, y0 = 1, dw = 6, dh = Math.min(10, h - 2), wy = y0 + h / 2, zf = cz + d / 2 - t / 2;
+  const sideW = w / 2 - dw / 2;
+  const parts = [
+    mk(`${nm}_Floor`, "Block", [w, 1, d], [cx, 0.5, cz], floor),
+    mk(`${nm}_Wall_Back`, "Block", [w, h, t], [cx, wy, cz - d / 2 + t / 2], wall),
+    mk(`${nm}_Wall_Left`, "Block", [t, h, d], [cx - w / 2 + t / 2, wy, cz], wall),
+    mk(`${nm}_Wall_Right`, "Block", [t, h, d], [cx + w / 2 - t / 2, wy, cz], wall),
+    mk(`${nm}_Wall_FrontL`, "Block", [sideW, h, t], [cx - dw / 2 - sideW / 2, wy, zf], wall),
+    mk(`${nm}_Wall_FrontR`, "Block", [sideW, h, t], [cx + dw / 2 + sideW / 2, wy, zf], wall),
+    mk(`${nm}_Lintel`, "Block", [dw, h - dh, t], [cx, y0 + dh + (h - dh) / 2, zf], wall),
+    mk(`${nm}_Door`, "Block", [dw, dh, 0.3], [cx, y0 + dh / 2, zf], "Bright blue", { tr: 0.3, canCollide: false }),
+    mk(`${nm}_Roof`, "Block", [w + 4, 1.5, d + 4], [cx, y0 + h + 0.75, cz], roof),
+    mk(`${nm}_Window_L`, "Block", [0.3, 5, 6], [cx - w / 2 - 0.05, y0 + h * 0.55, cz], "Light blue", { tr: 0.5, material: "Glass", canCollide: false }),
+    mk(`${nm}_Window_R`, "Block", [0.3, 5, 6], [cx + w / 2 + 0.05, y0 + h * 0.55, cz], "Light blue", { tr: 0.5, material: "Glass", canCollide: false })
+  ];
+  if (a.spawn) parts.push(mk("SpawnLocation", "Block", [6, 1, 6], [cx, 1.5, cz + d / 2 + 6], "Medium stone grey"));
+  return parts;
+}
+
+function buildTree(a) {
+  const count = Math.round(clampN(a.count, 1, 20, 1)), spread = clampN(a.spread, 4, 200, 30);
+  const H = clampN(a.height, 4, 40, 8);
+  const nm = String(a.name || "Tree"), leaf = a.leafColor || "Bright green", trunk = a.trunkColor || "Reddish brown";
+  const parts = [];
+  for (let i = 0; i < count; i++) {
+    const ang = i * 2.399, r = count === 1 ? 0 : spread * Math.sqrt((i + 1) / count);
+    const x = num(a.x) + Math.cos(ang) * r, z = num(a.z) + Math.sin(ang) * r;
+    const k = 0.85 + ((i * 37) % 30) / 100;
+    const h = H * k;
+    parts.push(mk(`${nm}${i + 1}_Trunk`, "Cylinder", [h, 1.6, 1.6], [x, h / 2, z], trunk, { rot: [0, 0, 90] }));
+    parts.push(mk(`${nm}${i + 1}_Leaves1`, "Ball", [h * 0.9, h * 0.9, h * 0.9], [x, h + h * 0.2, z], leaf));
+    parts.push(mk(`${nm}${i + 1}_Leaves2`, "Ball", [h * 0.6, h * 0.6, h * 0.6], [x + h * 0.25, h + h * 0.05, z + h * 0.1], leaf));
+  }
+  return parts;
+}
+
+function buildStairs(a) {
+  const n = Math.round(clampN(a.steps, 2, 60, 10)), w = clampN(a.width, 2, 60, 6);
+  const sh = clampN(a.stepHeight, 0.3, 3, 1), sd = clampN(a.stepDepth, 0.5, 6, 2);
+  const dir = String(a.direction || "+z").toLowerCase();
+  const dv = { "+z": [0, 1], "-z": [0, -1], "+x": [1, 0], "-x": [-1, 0] }[dir] || [0, 1];
+  const nm = String(a.name || "Stairs"), col = a.color || "Medium stone grey", y0 = num(a.y);
+  const alongX = dv[0] !== 0;
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const hh = a.solid === false ? sh : sh * (i + 1);
+    const cy = a.solid === false ? y0 + sh * i + sh / 2 : y0 + hh / 2;
+    const off = sd * i + sd / 2;
+    const x = num(a.x) + dv[0] * off, z = num(a.z) + dv[1] * off;
+    parts.push(mk(`${nm}_${i + 1}`, "Block", alongX ? [sd, hh, w] : [w, hh, sd], [x, cy, z], col));
+  }
+  return parts;
+}
+
+function buildFence(a) {
+  const x1 = num(a.fromX), z1 = num(a.fromZ), x2 = num(a.toX, x1 + 20), z2 = num(a.toZ, z1);
+  const dx = x2 - x1, dz = z2 - z1, len = Math.hypot(dx, dz);
+  if (len < 1) throw new Error("Pagar terlalu pendek (minimal 1 stud).");
+  const sp = clampN(a.postSpacing, 2, 12, 4), H = clampN(a.height, 2, 12, 4);
+  const nm = String(a.name || "Fence"), col = a.color || "Reddish brown";
+  const n = Math.min(200, Math.ceil(len / sp));
+  const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
+  const parts = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    parts.push(mk(`${nm}_Post${i + 1}`, "Block", [0.6, H, 0.6], [x1 + dx * t, H / 2, z1 + dz * t], col));
+  }
+  [0.35, 0.8].forEach((k, j) => {
+    parts.push(mk(`${nm}_Rail${j + 1}`, "Block", [0.3, 0.4, len], [x1 + dx / 2, H * k, z1 + dz / 2], col, { rot: [0, yaw, 0] }));
+  });
+  return parts;
+}
+
+function buildRoad(a) {
+  const x1 = num(a.fromX), z1 = num(a.fromZ), x2 = num(a.toX, x1 + 40), z2 = num(a.toZ, z1);
+  const dx = x2 - x1, dz = z2 - z1, len = Math.hypot(dx, dz);
+  if (len < 2) throw new Error("Jalan terlalu pendek (minimal 2 stud).");
+  const w = clampN(a.width, 4, 60, 12), nm = String(a.name || "Road");
+  const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
+  const parts = [mk(`${nm}_Asphalt`, "Block", [w, 0.4, len], [x1 + dx / 2, 0.2, z1 + dz / 2], "Black", { rot: [0, yaw, 0] })];
+  if (a.dashes !== false) {
+    const nd = Math.min(60, Math.floor(len / 8));
+    for (let i = 0; i < nd; i++) {
+      const t = (i + 0.5) / nd;
+      parts.push(mk(`${nm}_Dash${i + 1}`, "Block", [0.5, 0.1, 3], [x1 + dx * t, 0.45, z1 + dz * t], "New Yeller", { rot: [0, yaw, 0], canCollide: false }));
+    }
+  }
+  return parts;
+}
+
+// ============================================================
+// REVIEW SCENE
+// ============================================================
+function rotMat(rx, ry, rz) {
+  const a = Math.cos(rx), b = Math.sin(rx), c = Math.cos(ry), d = Math.sin(ry), e = Math.cos(rz), f = Math.sin(rz);
+  const ae = a * e, af = a * f, be = b * e, bf = b * f;
+  return [[c * e, -c * f, d], [af + be * d, ae - bf * d, -b * c], [bf - ae * d, be + af * d, a * c]];
+}
+function vec(v, def) {
+  const arr = Array.isArray(v) ? v : String(v ?? "").split(",");
+  return [0, 1, 2].map((i) => (Number.isFinite(Number(arr[i])) && arr[i] !== "" && arr[i] !== undefined ? Number(arr[i]) : def[i]));
+}
+function aabb(p) {
+  const s = vec(p.size, [4, 1, 2]), pos = vec(p.pos ?? p.position, [0, 5, 0]);
+  const r = vec(p.rot ?? p.rotation, [0, 0, 0]).map((x) => (x * Math.PI) / 180);
+  const m = rotMat(r[0], r[1], r[2]);
+  const h = [0, 1, 2].map((i) => (Math.abs(m[i][0]) * s[0] + Math.abs(m[i][1]) * s[1] + Math.abs(m[i][2]) * s[2]) / 2);
+  return { min: pos.map((v, i) => v - h[i]), max: pos.map((v, i) => v + h[i]), size: s, pos };
+}
+function reviewScene(scene) {
+  const parts = Array.isArray(scene.parts) ? scene.parts : [];
+  const issues = [];
+  const boxes = parts.map((p) => ({ p, b: aabb(p) }));
+  const names = {};
+  boxes.forEach(({ p }) => { const n = String(p.name || "Part"); names[n] = (names[n] || 0) + 1; });
+  const dup = Object.entries(names).filter(([, c]) => c > 1);
+  if (dup.length) issues.push({ type: "nama_ganda", detail: `${dup.length} nama dipakai lebih dari sekali.`, contoh: dup.slice(0, 8).map(([n, c]) => `${n} x${c}`) });
+  if (!parts.some((p) => p.cls === "SpawnLocation" || /^spawnlocation$/i.test(String(p.name)))) issues.push({ type: "tanpa_spawn", detail: "Tidak ada SpawnLocation." });
+  const tiny = boxes.filter(({ b }) => b.size.some((v) => v < 0.05) || b.size.some((v) => v > 2048));
+  if (tiny.length) issues.push({ type: "ukuran_tidak_wajar", detail: "Dimensi di luar 0.05..2048 stud.", parts: tiny.slice(0, 10).map(({ p }) => p.name) });
+  const eps = 0.15;
+  const touch = (A, B) => [0, 1, 2].every((i) => A.min[i] <= B.max[i] + eps && A.max[i] >= B.min[i] - eps);
+  const floating = [];
+  boxes.forEach((x, i) => {
+    if (x.b.min[1] <= 0.3) return;
+    if (x.b.size[0] > 200 || x.b.size[2] > 200) return;
+    if (!boxes.some((y, j) => j !== i && touch(x.b, y.b))) floating.push(x.p.name);
+  });
+  if (floating.length) issues.push({ type: "melayang", detail: "Part tidak menyentuh tanah maupun part lain.", parts: floating.slice(0, 15), total: floating.length });
+  if (boxes.length <= 600) {
+    const over = [];
+    for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+      const A = boxes[i].b, B = boxes[j].b;
+      const ix = [0, 1, 2].map((k) => Math.min(A.max[k], B.max[k]) - Math.max(A.min[k], B.min[k]));
+      if (ix.some((v) => v <= 0.05)) continue;
+      const vi = ix[0] * ix[1] * ix[2];
+      const va = (A.max[0] - A.min[0]) * (A.max[1] - A.min[1]) * (A.max[2] - A.min[2]);
+      const vb = (B.max[0] - B.min[0]) * (B.max[1] - B.min[1]) * (B.max[2] - B.min[2]);
+      if (va > 0.01 && vb > 0.01 && vi > 0.5 * Math.min(va, vb)) over.push(`${boxes[i].p.name} <-> ${boxes[j].p.name}`);
+    }
+    if (over.length) issues.push({ type: "tumpang_tindih", detail: "Dua part saling menembus >50% volume.", pairs: over.slice(0, 10), total: over.length });
+  }
+  if (parts.length > 2000) issues.push({ type: "terlalu_banyak_part", detail: `${parts.length} part. Pertimbangkan Model/MeshPart.` });
+  return {
+    ok: !issues.some((x) => x.type !== "info"),
+    stats: { parts: parts.length, scripts: (scene.scripts || []).length, remotes: (scene.remotes || []).length, guis: (scene.guis || []).length },
+    issues,
+    saran: issues.length ? "Perbaiki temuan di atas lalu jalankan studio_review_scene lagi." : "Scene bersih."
+  };
+}
+
+// ============================================================
+// TOOL LIST
+// ============================================================
+function toolList() {
+  const partProps = {
+    name: { type: "string", description: "Nama unik part." },
+    shape: { type: "string", enum: ["Block", "Ball", "Cylinder", "Wedge"] },
+    size: { type: "string", description: "Panjang X,tinggi Y,lebar Z. Contoh: 4,1,2" },
+    position: { type: "string", description: "Titik TENGAH part: x,y,z." },
+    rotation: { type: "string", description: "x,y,z derajat." },
+    color: { type: "string", description: "BrickColor, mis. Bright blue / White / Medium stone grey" },
+    transparency: { type: "number", description: "0 (padat) sampai 1 (hilang)" },
+    material: { type: "string", description: "Plastic, Neon, Glass, Metal, Wood, Concrete, Grass, Ice" },
+    anchored: { type: "boolean" },
+    canCollide: { type: "boolean" },
+    parent: { type: "string" }
+  };
+  const scriptProps = {
+    name: { type: "string" },
+    type: { type: "string", enum: ["Script", "LocalScript", "ModuleScript"] },
+    source: { type: "string" },
+    parent: { type: "string" }
+  };
+  const remoteProps = {
+    name: { type: "string" },
+    type: { type: "string", enum: ["RemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction"] },
+    parent: { type: "string" }
+  };
+  const guiProps = {
+    name: { type: "string" },
+    type: { type: "string", enum: ["ScreenGui", "Frame", "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton", "ScrollingFrame"] },
+    size: { type: "string" },
+    position: { type: "string" },
+    text: { type: "string" },
+    backgroundColor: { type: "string" },
+    textColor: { type: "string" },
+    parent: { type: "string" }
+  };
+  const ns = (props, req) => ({ type: "object", properties: props, ...(req ? { required: req } : {}) });
+  const xz = { x: { type: "number" }, z: { type: "number" } };
+  return [
+    { name: "studio_get_skill", description: "BACA DULU sebelum membangun. Tanpa name = daftar skill. Baca juga skill quality; untuk script: leaderboard, obby_script, sprint_ui, monster.", inputSchema: ns({ name: { type: "string" } }) },
+    { name: "studio_builder_prompt", description: "Panduan singkat.", inputSchema: ns({ template: { type: "string" } }) },
+    { name: "get_universe", description: "Info universe Roblox.", inputSchema: ns({ universe_id: { type: "string" } }, ["universe_id"]) },
+    { name: "get_place", description: "Info place Roblox.", inputSchema: ns({ universe_id: { type: "string" }, place_id: { type: "string" } }, ["universe_id", "place_id"]) },
+    { name: "datastore_get", description: "Baca Standard DataStore.", inputSchema: ns({ universe_id: { type: "string" }, datastore: { type: "string" }, key: { type: "string" }, scope: { type: "string" } }, ["universe_id", "datastore", "key"]) },
+    { name: "datastore_set", description: "Tulis Standard DataStore.", inputSchema: ns({ universe_id: { type: "string" }, datastore: { type: "string" }, key: { type: "string" }, scope: { type: "string" }, value: { type: "string" } }, ["universe_id", "datastore", "key", "value"]) },
+    { name: "run_luau", description: "Luau headless lewat Open Cloud.", inputSchema: ns({ universe_id: { type: "string" }, place_id: { type: "string" }, script: { type: "string" } }, ["universe_id", "place_id", "script"]) },
+    { name: "get_luau_task", description: "Cek run_luau yang belum selesai.", inputSchema: ns({ task_path: { type: "string" } }, ["task_path"]) },
+    { name: "studio_status", description: "Cek apakah app terhubung.", inputSchema: ns({}) },
+    { name: "studio_build_room", description: "Ruangan berperabot (meja, kasur, rak).", inputSchema: ns({ ...xz, width: { type: "number" }, depth: { type: "number" }, name: { type: "string" } }) },
+    { name: "studio_build_obby", description: "Obby lengkap dengan rintangan Kill_ (pasang script dari skill obby_script).", inputSchema: ns({ ...xz, count: { type: "number" } }) },
+    { name: "studio_build_house", description: "Rumah lengkap.", inputSchema: ns({ ...xz, width: { type: "number" }, depth: { type: "number" }, height: { type: "number" }, wallColor: { type: "string" }, roofColor: { type: "string" }, floorColor: { type: "string" }, name: { type: "string" }, spawn: { type: "boolean" } }) },
+    { name: "studio_build_tree", description: "Pohon.", inputSchema: ns({ ...xz, height: { type: "number" }, count: { type: "number" }, spread: { type: "number" }, leafColor: { type: "string" }, trunkColor: { type: "string" }, name: { type: "string" } }) },
+    { name: "studio_build_stairs", description: "Tangga.", inputSchema: ns({ ...xz, y: { type: "number" }, steps: { type: "number" }, width: { type: "number" }, stepHeight: { type: "number" }, stepDepth: { type: "number" }, direction: { type: "string", enum: ["+z", "-z", "+x", "-x"] }, solid: { type: "boolean" }, color: { type: "string" }, name: { type: "string" } }) },
+    { name: "studio_build_fence", description: "Pagar lurus.", inputSchema: ns({ fromX: { type: "number" }, fromZ: { type: "number" }, toX: { type: "number" }, toZ: { type: "number" }, postSpacing: { type: "number" }, height: { type: "number" }, color: { type: "string" }, name: { type: "string" } }, ["fromX", "fromZ", "toX", "toZ"]) },
+    { name: "studio_build_road", description: "Jalan aspal lurus.", inputSchema: ns({ fromX: { type: "number" }, fromZ: { type: "number" }, toX: { type: "number" }, toZ: { type: "number" }, width: { type: "number" }, dashes: { type: "boolean" }, name: { type: "string" } }, ["fromX", "fromZ", "toX", "toZ"]) },
+    { name: "studio_review_scene", description: "Review scene.", inputSchema: ns({}) },
+    { name: "studio_create_part", description: "Buat satu Part.", inputSchema: ns(partProps) },
+    { name: "studio_batch_parts", description: "Buat banyak Part (maks 500).", inputSchema: ns({ parts: { type: "array", items: { type: "object", properties: partProps } } }, ["parts"]) },
+    { name: "studio_update_part", description: "Update Part.", inputSchema: ns({ ...partProps }, ["name"]) },
+    { name: "studio_delete_part", description: "Hapus Part.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
+    { name: "studio_clone_part", description: "Clone Part.", inputSchema: ns({ name: { type: "string" }, newName: { type: "string" }, offset: { type: "string" } }, ["name"]) },
+    { name: "studio_move_part", description: "Pindah Part.", inputSchema: ns({ name: { type: "string" }, position: { type: "string" } }, ["name", "position"]) },
+    { name: "studio_scale_part", description: "Ubah ukuran Part.", inputSchema: ns({ name: { type: "string" }, size: { type: "string" } }, ["name", "size"]) },
+    { name: "studio_rotate_part", description: "Rotasi Part.", inputSchema: ns({ name: { type: "string" }, rotation: { type: "string" } }, ["name", "rotation"]) },
+    { name: "studio_clear_scene", description: "Hapus semua Part.", inputSchema: ns({}) },
+    { name: "studio_create_model", description: "WAJIB dipakai untuk benda yang terdiri dari beberapa part (rumah, pohon, mobil) supaya jadi satu Model dan Workspace rapi.", inputSchema: ns({ name: { type: "string" }, parts: { type: "array", items: { type: "object", properties: partProps } } }, ["name", "parts"]) },
+    { name: "studio_group_parts", description: "Group Part jadi Model.", inputSchema: ns({ name: { type: "string" }, partNames: { type: "array", items: { type: "string" } } }, ["name", "partNames"]) },
+    { name: "studio_create_script", description: "Buat Script/LocalScript/ModuleScript. Remote harus dibuat dulu dengan studio_create_remote; script dilarang membuat Remote via Instance.new, cukup WaitForChild.", inputSchema: ns(scriptProps, ["name", "type", "source"]) },
+    { name: "studio_update_script", description: "Update Script.", inputSchema: ns({ name: { type: "string" }, source: { type: "string" } }, ["name", "source"]) },
+    { name: "studio_delete_script", description: "Hapus Script.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
+    { name: "studio_list_scripts", description: "List Script.", inputSchema: ns({}) },
+    { name: "studio_create_remote", description: "WAJIB dipakai untuk membuat RemoteEvent/RemoteFunction/BindableEvent sebagai objek nyata (default di ReplicatedStorage). JANGAN membuatnya dengan Instance.new di dalam script. Buat remote dulu, baru script yang memakainya lewat ReplicatedStorage:WaitForChild(\"Nama\").", inputSchema: ns(remoteProps, ["name", "type"]) },
+    { name: "studio_delete_remote", description: "Hapus Remote.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
+    { name: "studio_list_remotes", description: "List Remote.", inputSchema: ns({}) },
+    { name: "studio_create_gui", description: "Buat GUI.", inputSchema: ns(guiProps, ["name", "type"]) },
+    { name: "studio_delete_gui", description: "Hapus GUI.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
+    { name: "studio_create_folder", description: "Buat Folder/Model.", inputSchema: ns({ name: { type: "string" }, type: { type: "string", enum: ["Folder", "Model"] } }, ["name"]) },
+    { name: "studio_create_light", description: "PointLight di Part.", inputSchema: ns({ name: { type: "string" }, parentPart: { type: "string" }, color: { type: "string" }, brightness: { type: "number" }, range: { type: "number" } }, ["name", "parentPart"]) },
+    { name: "studio_set_lighting", description: "Atur Lighting.", inputSchema: ns({ ambient: { type: "string" }, brightness: { type: "number" }, clockTime: { type: "number" }, fogColor: { type: "string" } }) },
+    { name: "studio_set_attribute", description: "Set atribut Part.", inputSchema: ns({ name: { type: "string" }, attr: { type: "string" }, value: { type: "string" } }, ["name", "attr", "value"]) },
+    { name: "studio_get_scene", description: "Ambil scene JSON.", inputSchema: ns({}) },
+    { name: "studio_save_scene", description: "Simpan scene ke slot lokal app.", inputSchema: ns({ slot: { type: "string" } }) },
+    { name: "studio_load_scene", description: "Muat scene dari slot lokal app.", inputSchema: ns({ slot: { type: "string" } }) },
+    { name: "studio_get_stats", description: "Statistik scene.", inputSchema: ns({}) },
+    { name: "studio_find_part", description: "Cari part.", inputSchema: ns({ query: { type: "string" } }, ["query"]) },
+    { name: "studio_undo", description: "Undo.", inputSchema: ns({}) },
+    { name: "studio_measure", description: "Jarak 2 part.", inputSchema: ns({ part1: { type: "string" }, part2: { type: "string" } }, ["part1", "part2"]) },
+    { name: "studio_set_camera", description: "Atur kamera editor.", inputSchema: ns({ x: { type: "number" }, y: { type: "number" }, z: { type: "number" }, distance: { type: "number" }, theta: { type: "number" }, phi: { type: "number" } }) },
+    { name: "studio_preview_scene", description: "Mode preview.", inputSchema: ns({}) },
+    // ===== SAVED VERSIONS (BARU) =====
+    { name: "studio_save_version", description: "Simpan scene aktif ke SAVED version dengan nama + tanggal. Bisa dipublish jadi Published lewat studio_publish_saved.", inputSchema: ns({ name: { type: "string", description: "Nama saved, mis. 'Rumah v1'" } }, ["name"]) },
+    { name: "studio_list_saved", description: "Daftar Saved version (nama, tanggal, jumlah part/script).", inputSchema: ns({}) },
+    { name: "studio_load_saved", description: "Muat Saved version ke editor (by id).", inputSchema: ns({ saved_id: { type: "string" } }, ["saved_id"]) },
+    { name: "studio_delete_saved", description: "Hapus Saved version.", inputSchema: ns({ saved_id: { type: "string" } }, ["saved_id"]) },
+    { name: "studio_publish_saved", description: "Publish Saved version ke Roblox place. Pakai API Key user. Default version_type=Published (langsung live).", inputSchema: ns({ session: { type: "string" }, universe_id: { type: "string" }, place_id: { type: "string" }, saved_id: { type: "string", description: "ID Saved yang mau dipublish" }, version_type: { type: "string", enum: ["Saved", "Published"] } }, ["session", "universe_id", "place_id", "saved_id"]) },
+    // ===== PUBLISH =====
+    { name: "studio_list_places", description: "Daftar experience publik milik akun yang login.", inputSchema: ns({ session: { type: "string" } }, ["session"]) },
+    { name: "studio_export_file", description: "Simpan scene aktif di app RoStudio sebagai file project (muncul di Saved, bisa di-export ke baseplate baru/saved atau di-publish). Panggil setelah selesai membangun.", inputSchema: ns({ name: { type: "string" }, description: { type: "string" } }, ["name"]) },
+    { name: "studio_set_anchored", description: "Anchor / unanchor satu part. Part bergerak (kendaraan, monster, pintu fisika) harus unanchored.", inputSchema: ns({ name: { type: "string" }, anchored: { type: "boolean" } }, ["name"]) },
+    { name: "studio_create_animation", description: "Animasi keyframe untuk satu part (menjadi Script TweenService bernama Anim_<part>, bisa di-preview di app). keys: JSON array [{\"t\":0,\"pos\":[x,y,z],\"rot\":[rx,ry,rz]}, ...] dengan t naik, min. 2 key.", inputSchema: ns({ part: { type: "string" }, keys: { type: "string" }, loop: { type: "boolean" } }, ["part", "keys"]) },
+    { name: "studio_export_rbxlx", description: "Export scene jadi .rbxlx XML.", inputSchema: ns({ scene: { type: "string" } }) },
+    { name: "studio_publish", description: "Publish scene aktif (bukan Saved) ke Roblox place. Untuk publish dari Saved pakai studio_publish_saved.", inputSchema: ns({ session: { type: "string" }, universe_id: { type: "string" }, place_id: { type: "string" }, scene: { type: "string" }, version_type: { type: "string", enum: ["Saved", "Published"] } }, ["session", "universe_id", "place_id"]) }
+  ];
+}
+
+// ============================================================
+// BRIDGE
+// ============================================================
+async function bridgeGuard(sess) {
+  const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
+  if (!b?.pairToken || Date.now() - (b.lastSeen || 0) > 45000)
+    throw new Error("Studio Bridge offline. Buka aplikasi RoStudio dan tekan Turn On.");
+  return b;
+}
+async function enqueue(sess, action, args) {
+  const id = `${String(Date.now()).padStart(13, "0")}-${rand(4)}`;
+  await store().setJSON(`bridgeq:${sess.data.deviceId}:${id}`, { id, action, args, createdAt: Date.now(), status: "sent" });
+  return { queued: true, commandId: id };
+}
+async function waitResult(id, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const r = await store().get(`bridge-result:${id}`, { type: "json" });
+    if (r) { try { await store().delete(`bridge-result:${id}`); } catch { /* abaikan */ } return r; }
+    await sleep(350);
+  }
+  return null;
+}
+async function enqueueWait(sess, action, args, ms = 4500) {
+  const q = await enqueue(sess, action, args);
+  const r = await waitResult(q.commandId, ms);
+  if (!r) return { status: "pending", commandId: q.commandId, note: `Belum ada balasan dalam ${ms} ms.` };
+  if (r.status === "error") throw new Error(`App menolak: ${r.result}`);
+  return { status: "success", commandId: q.commandId, result: r.result };
+}
+
+const TRUTHY = (v) => v === true || String(v).toLowerCase() === "true";
+const SHAPES = { block: "Block", ball: "Ball", sphere: "Ball", cylinder: "Cylinder", wedge: "Wedge" };
+const v3s = (v, def, lo, hi) => vec(v, def).map((n) => Math.min(hi, Math.max(lo, n))).map(f2).join(",");
+const normPart = (p = {}) => ({
+  name: String(p.name || "Part").slice(0, 80),
+  shape: SHAPES[String(p.shape || "Block").toLowerCase()] || "Block",
+  size: v3s(p.size, [4, 1, 2], 0.05, 2048),
+  position: v3s(p.position, [0, 5, 0], -100000, 100000),
+  rotation: v3s(p.rotation, [0, 0, 0], -360, 360),
+  color: String(p.color || "Bright blue"),
+  transparency: Math.min(1, Math.max(0, Number(p.transparency) || 0)),
+  material: String(p.material || "Plastic"),
+  anchored: p.anchored === undefined ? true : TRUTHY(p.anchored),
+  canCollide: p.canCollide === undefined ? true : TRUTHY(p.canCollide),
+  parent: String(p.parent || "Workspace")
+});
+const normParts = (arr) => {
+  if (!Array.isArray(arr) || !arr.length) throw new Error("parts wajib array berisi minimal 1 part.");
+  if (arr.length > 500) throw new Error("Maksimal 500 part per panggilan.");
+  return arr.map(normPart);
+};
+
+const R = 4500, W = 8000, B = 7500;
+const BRIDGE = {
+  studio_create_part: { action: "create_part", args: (a) => normPart(a), wait: R },
+  studio_batch_parts: { action: "batch", args: (a) => ({ parts: normParts(a.parts) }), wait: B },
+  studio_update_part: {
+    action: "update_part", wait: R,
+    args: (a) => {
+      const props = {};
+      for (const k of ["name", "shape", "size", "position", "rotation", "color", "material", "parent"]) if (a[k] !== undefined) props[k] = String(a[k]);
+      if (a.transparency !== undefined) props.transparency = Math.min(1, Math.max(0, Number(a.transparency) || 0));
+      for (const k of ["anchored", "canCollide"]) if (a[k] !== undefined) props[k] = TRUTHY(a[k]);
+      return { name: String(a.name || ""), props };
+    }
+  },
+  studio_delete_part: { action: "delete_part", args: (a) => ({ name: String(a.name || "") }), wait: R },
+  studio_clone_part: { action: "clone_part", args: (a) => ({ name: String(a.name || ""), newName: String(a.newName || a.name + "_copy"), offset: String(a.offset || "4,0,0") }), wait: R },
+  studio_move_part: { action: "move_part", args: (a) => ({ name: String(a.name || ""), position: String(a.position || "0,5,0") }), wait: R },
+  studio_scale_part: { action: "scale_part", args: (a) => ({ name: String(a.name || ""), size: String(a.size || "4,1,2") }), wait: R },
+  studio_rotate_part: { action: "rotate_part", args: (a) => ({ name: String(a.name || ""), rotation: String(a.rotation || "0,0,0") }), wait: R },
+  studio_clear_scene: { action: "clear_scene", args: () => ({}), wait: R },
+  studio_create_model: { action: "create_model", args: (a) => ({ name: String(a.name || "Model"), parts: normParts(a.parts) }), wait: B },
+  studio_group_parts: {
+    action: "group_parts", wait: R,
+    args: (a) => {
+      const names = Array.isArray(a.partNames) ? a.partNames.map(String) : [];
+      if (!names.length) throw new Error("partNames wajib array minimal 1.");
+      return { name: String(a.name || "Model"), partNames: names };
+    }
+  },
+  studio_set_anchored: { action: "set_anchored", args: (a) => ({ name: String(a.name || ""), anchored: a.anchored !== false }), wait: R },
+  studio_create_animation: { action: "create_anim", args: (a) => {
+    let keys; try { keys = typeof a.keys === "string" ? JSON.parse(a.keys) : a.keys; } catch { throw new Error("keys harus JSON array valid"); }
+    if (!Array.isArray(keys) || keys.length < 2) throw new Error("Butuh minimal 2 keyframe");
+    keys = keys.map((k) => ({ t: Number(k.t) || 0, pos: (k.pos || [0, 0, 0]).map(Number), rot: (k.rot || [0, 0, 0]).map(Number) })).sort((x, y) => x.t - y.t);
+    return { part: String(a.part || ""), keys, loop: a.loop !== false };
+  }, wait: R },
+  studio_export_file: { action: "export_file", args: (a) => ({ name: String(a.name || "Export"), description: String(a.description || "") }), wait: R },
+  studio_create_script: { action: "create_script", args: (a) => { guardRemote(a.source); return ({ name: String(a.name || "Script"), type: String(a.type || "Script"), source: String(a.source || ""), parent: String(a.parent || "ServerScriptService") }); }, wait: R },
+  studio_update_script: { action: "update_script", args: (a) => ({ name: String(a.name || ""), source: String(a.source || "") }), wait: R },
+  studio_delete_script: { action: "delete_script", args: (a) => ({ name: String(a.name || "") }), wait: R },
+  studio_list_scripts: { action: "list_scripts", args: () => ({}), wait: W },
+  studio_create_remote: { action: "create_remote", args: (a) => ({ name: String(a.name || "RemoteEvent"), type: String(a.type || "RemoteEvent"), parent: String(a.parent || "ReplicatedStorage") }), wait: R },
+  studio_delete_remote: { action: "delete_remote", args: (a) => ({ name: String(a.name || "") }), wait: R },
+  studio_list_remotes: { action: "list_remotes", args: () => ({}), wait: W },
+  studio_create_gui: {
+    action: "create_gui", wait: R,
+    args: (a) => ({
+      name: String(a.name || "Gui"), type: String(a.type || "Frame"),
+      size: String(a.size || "{0,200},{0,80}"), position: String(a.position || "{0,20},{0,20}"),
+      text: String(a.text || ""), backgroundColor: String(a.backgroundColor || "#1e2026"),
+      textColor: String(a.textColor || "#ffffff"), parent: String(a.parent || "StarterGui")
+    })
+  },
+  studio_delete_gui: { action: "delete_gui", args: (a) => ({ name: String(a.name || "") }), wait: R },
+  studio_create_folder: { action: "create_folder", args: (a) => ({ name: String(a.name || "Folder"), type: String(a.type || "Folder") }), wait: R },
+  studio_create_light: { action: "create_light", args: (a) => ({ name: String(a.name || "Light"), parentPart: String(a.parentPart || ""), color: String(a.color || "#ffffff"), brightness: num(a.brightness, 2), range: num(a.range, 16) }), wait: R },
+  studio_set_lighting: { action: "set_lighting", args: (a) => ({ ambient: String(a.ambient || "#ffffff"), brightness: num(a.brightness, 1), clockTime: num(a.clockTime, 14), fogColor: String(a.fogColor || "#9fb8c9") }), wait: R },
+  studio_set_attribute: { action: "set_attribute", args: (a) => ({ name: String(a.name || ""), attr: String(a.attr || ""), value: String(a.value ?? "") }), wait: R },
+  studio_get_scene: { action: "get_scene", args: () => ({}), wait: W, raw: true },
+  studio_save_scene: { action: "save_scene", args: (a) => ({ slot: String(a.slot || "default") }), wait: R },
+  studio_load_scene: { action: "load_scene", args: (a) => ({ slot: String(a.slot || "default") }), wait: R },
+  studio_get_stats: { action: "get_stats", args: () => ({}), wait: W },
+  studio_find_part: { action: "find_part", args: (a) => ({ query: String(a.query || "") }), wait: W, raw: true },
+  studio_undo: { action: "undo", args: () => ({}), wait: R },
+  studio_measure: { action: "measure", args: (a) => ({ part1: String(a.part1 || ""), part2: String(a.part2 || "") }), wait: W },
+  studio_set_camera: {
+    action: "set_camera", wait: R,
+    args: (a) => {
+      const n = (v) => (v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v) : null);
+      return { x: n(a.x), y: n(a.y), z: n(a.z), distance: n(a.distance), theta: n(a.theta), phi: n(a.phi) };
+    }
+  },
+  studio_preview_scene: { action: "preview_scene", args: () => ({}), wait: R }
+};
+function buildRoom(a) {
+  const x = num(a.x), z = num(a.z), w = clampN(a.width, 12, 100, 24), d = clampN(a.depth, 12, 100, 24), n = String(a.name || "Room");
+  const p = (s, size, pos, col) => mk(`${n}_${s}`, "Block", size, pos, col);
+  return [p("Floor", [w, 1, d], [x, 0.5, z], "Reddish brown"), p("Back", [w, 12, 1], [x, 7, z - d / 2], "Brick yellow"),
+    p("Left", [1, 12, d], [x - w / 2, 7, z], "Brick yellow"), p("Right", [1, 12, d], [x + w / 2, 7, z], "Brick yellow"),
+    p("TableTop", [6, 0.5, 4], [x, 4, z], "Dark orange"), p("TableLeg", [1, 2.75, 1], [x, 2.4, z], "Dark orange"),
+    p("Bed", [6, 2, 9], [x - w / 2 + 4, 2, z - d / 2 + 6], "Bright red"), p("Shelf", [6, 8, 1.5], [x + w / 4, 5, z - d / 2 + 1.5], "Reddish brown")];
+}
+function buildObby(a) {
+  const x = num(a.x), z = num(a.z), count = Math.round(clampN(a.count, 3, 60, 15)), cols = ["Bright blue", "Bright green", "Bright yellow"];
+  const parts = [mk("Obby_Start", "Block", [12, 1, 12], [x, 3, z], "Medium stone grey")];
+  for (let i = 1; i <= count; i++) {
+    const pos = [x + Math.sin(i * 0.9) * 6, 3 + i * 0.8, z - i * 10];
+    parts.push(mk(`Obby_Step${i}`, "Block", [6, 1, 6], pos, cols[i % 3]));
+    if (i % 4 === 0) parts.push(mk(`Kill_${i}`, "Block", [6, 0.4, 1], [pos[0], pos[1] + 0.7, pos[2]], "Bright red"));
+  }
+  return parts;
+}
+const MACROS = { studio_build_room: buildRoom, studio_build_obby: buildObby, studio_build_house: buildHouse, studio_build_tree: buildTree, studio_build_stairs: buildStairs, studio_build_fence: buildFence, studio_build_road: buildRoad };
+
+async function fetchScene(sess) {
+  const r = await enqueueWait(sess, "get_scene", {}, W);
+  if (r.status !== "success") throw new Error("App tidak membalas permintaan scene.");
+  let scene;
+  try { scene = JSON.parse(r.result); } catch { throw new Error("Scene dari app bukan JSON valid."); }
+  return scene;
+}
+
+// ============================================================
+// SAVED HELPERS (BARU)
+// ============================================================
+const savedKey = (deviceId, id) => `saved:${deviceId}:${id}`;
+const savedIndexKey = (deviceId, id) => `saved-idx:${deviceId}:${id}`;
+function makeSavedId(name) {
+  const slug = String(name || "scene").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "scene";
+  return `${slug}-${Date.now().toString(36)}-${rand(3)}`;
+}
+async function saveVersion(sess, name, scene) {
+  if (!name || !String(name).trim()) throw new Error("Nama saved wajib diisi.");
+  const id = makeSavedId(name);
+  const savedAt = Date.now();
+  const meta = {
+    id, name: String(name).trim().slice(0, 60),
+    savedAt, savedAtStr: new Date(savedAt).toISOString(),
+    parts: Array.isArray(scene.parts) ? scene.parts.length : 0,
+    scripts: Array.isArray(scene.scripts) ? scene.scripts.length : 0,
+    remotes: Array.isArray(scene.remotes) ? scene.remotes.length : 0,
+    guis: Array.isArray(scene.guis) ? scene.guis.length : 0
+  };
+  await store().setJSON(savedKey(sess.data.deviceId, id), { meta, scene });
+  await store().setJSON(savedIndexKey(sess.data.deviceId, id), meta);
+  return meta;
+}
+async function listSaved(sess) {
+  const listed = await store().list({ prefix: `saved-idx:${sess.data.deviceId}:` });
+  const items = [];
+  for (const b of listed.blobs) {
+    const m = await store().get(b.key, { type: "json" });
+    if (m) items.push(m);
+  }
+  items.sort((a, b) => b.savedAt - a.savedAt);
+  return items;
+}
+async function getSaved(sess, id) {
+  const r = await store().get(savedKey(sess.data.deviceId, id), { type: "json" });
+  if (!r) throw new Error(`Saved tidak ditemukan: ${id}`);
+  return r;
+}
+async function deleteSaved(sess, id) {
+  await store().delete(savedKey(sess.data.deviceId, id));
+  await store().delete(savedIndexKey(sess.data.deviceId, id));
+}
+
+// ============================================================
+// RBXLX EXPORT
+// ============================================================
+const BRICK = {
+  "Bright blue": "#0d69ac", "Bright red": "#c4281c", "Bright green": "#4b974b", "Bright yellow": "#f5cd30",
+  "White": "#f2f3f3", "Black": "#1b2a35", "Medium stone grey": "#a3a2a5", "Dark stone grey": "#5d6168",
+  "Reddish brown": "#8c4b2f", "Cyan": "#38c6d9", "Light blue": "#9fc3e9", "New Yeller": "#ffff00",
+  "Really red": "#ff0000", "Lime green": "#00ff00", "Bright orange": "#da8541", "Bright violet": "#7d4ec4",
+  "Gold": "#d4a017", "Deep blue": "#002060", "Navy blue": "#1b2a4a", "Silver": "#c0c0c0", "Maroon": "#800000",
+  "Earth green": "#3a7d44", "Sand yellow": "#d8c48a", "Pastel yellow": "#fff59d", "Pastel blue": "#a3d5ff"
+};
+const MAT_ID = { Plastic: 256, SmoothPlastic: 272, Neon: 288, Wood: 512, Concrete: 816, Metal: 1088, Grass: 1280, Ice: 1536, Glass: 1568, ForceField: 1584 };
+const escapeXml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const fx = (v) => { let x = Number(v); if (!Number.isFinite(x)) x = 0; x = Math.round(x * 1e5) / 1e5; if (Object.is(x, -0)) x = 0; return x.toFixed(5).replace(/\.?0+$/, ""); };
+const cdata = (s) => String(s ?? "").replace(/]]>/g, "]]]]><![CDATA[>");
+
+function sceneToRbxlx(scene) {
+  let n = 0;
+  const ref = () => `RBX${n++}`;
+  const parts = Array.isArray(scene.parts) ? scene.parts : [];
+  const scripts = Array.isArray(scene.scripts) ? scene.scripts : [];
+  const remotes = Array.isArray(scene.remotes) ? scene.remotes : [];
+
+  const partOne = (p) => {
+    const sz = vec(p.size, [4, 1, 2]), pos = vec(p.pos ?? p.position, [0, 5, 0]);
+    const rot = vec(p.rot ?? p.rotation, [0, 0, 0]).map((x) => (x * Math.PI) / 180);
+    const m = rotMat(rot[0], rot[1], rot[2]);
+    const hex = BRICK[p.color] || "#a3a2a5";
+    const rgb = ((0xff000000 | (parseInt(hex.slice(1, 3), 16) << 16) | (parseInt(hex.slice(3, 5), 16) << 8) | parseInt(hex.slice(5, 7), 16)) >>> 0);
+    const cls = p.cls === "SpawnLocation" ? "SpawnLocation" : p.shape === "Wedge" ? "WedgePart" : "Part";
+    const shapeTok = cls === "Part" && (p.shape === "Ball" || p.shape === "Cylinder") ? `<token name="shape">${p.shape === "Ball" ? 0 : 2}</token>` : "";
+    const tr = Math.min(1, Math.max(0, Number(p.tr ?? p.transparency) || 0));
+    const mat = MAT_ID[p.material] || 256;
+    const cc = p.canCollide === false ? "false" : "true";
+    return `<Item class="${cls}" referent="${ref()}"><Properties>
+<string name="Name">${escapeXml(p.name || "Part")}</string>
+<bool name="Anchored">${p.anchored === false ? "false" : "true"}</bool><bool name="CanCollide">${cc}</bool>
+<float name="Transparency">${fx(tr)}</float>
+<token name="Material">${mat}</token>${shapeTok}
+<Vector3 name="size"><X>${fx(sz[0])}</X><Y>${fx(sz[1])}</Y><Z>${fx(sz[2])}</Z></Vector3>
+<CoordinateFrame name="CFrame"><X>${fx(pos[0])}</X><Y>${fx(pos[1])}</Y><Z>${fx(pos[2])}</Z><R00>${fx(m[0][0])}</R00><R01>${fx(m[0][1])}</R01><R02>${fx(m[0][2])}</R02><R10>${fx(m[1][0])}</R10><R11>${fx(m[1][1])}</R11><R12>${fx(m[1][2])}</R12><R20>${fx(m[2][0])}</R20><R21>${fx(m[2][1])}</R21><R22>${fx(m[2][2])}</R22></CoordinateFrame>
+<Color3uint8 name="Color3uint8">${rgb}</Color3uint8>
+</Properties></Item>`;
+  };
+  const groups = new Map();
+  for (const p of parts) { const g = p.group || ""; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
+  const partXml = [...groups].map(([g, list]) => { const x = list.map(partOne).join("\n"); return g ? `<Item class="Model" referent="${ref()}"><Properties><string name="Name">${escapeXml(g)}</string></Properties>${x}</Item>` : x; }).join("\n");
+
+  const scriptItem = (s) => {
+    const cls = ["Script", "LocalScript", "ModuleScript"].includes(s.type) ? s.type : "Script";
+    return `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(s.name || "Script")}</string><ProtectedString name="Source"><![CDATA[${cdata(s.source)}]]></ProtectedString></Properties></Item>`;
+  };
+  const serverScripts = scripts.filter((s) => s.type !== "LocalScript" && s.type !== "ModuleScript").map(scriptItem).join("\n");
+  const localScripts = scripts.filter((s) => s.type === "LocalScript").map(scriptItem).join("\n");
+  const moduleScripts = scripts.filter((s) => s.type === "ModuleScript").map(scriptItem).join("\n");
+  const remoteXml = remotes.map((r) => {
+    const cls = ["RemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction"].includes(r.type) ? r.type : "RemoteEvent";
+    return `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(r.name || cls)}</string></Properties></Item>`;
+  }).join("\n");
+
+  const svc = (cls, inner) => `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${cls}</string></Properties>${inner}</Item>`;
+  return `<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+${svc("Workspace", `<Item class="Camera" referent="${ref()}"><Properties><string name="Name">Camera</string></Properties></Item><Item class="Terrain" referent="${ref()}"><Properties><string name="Name">Terrain</string></Properties></Item>` + partXml)}
+${svc("ServerScriptService", serverScripts)}
+${svc("ReplicatedStorage", moduleScripts + remoteXml)}
+${svc("StarterPlayer", `<Item class="StarterPlayerScripts" referent="${ref()}"><Properties><string name="Name">StarterPlayerScripts</string></Properties>${localScripts}</Item>`)}
+${svc("Lighting", "")}
+${svc("Players", "")}
+${svc("StarterGui", "")}
+${svc("StarterPack", "")}
+${svc("ServerStorage", "")}
+${svc("SoundService", "")}
+${svc("Teams", "")}
+</roblox>`;
+}
+
+// ============================================================
+// PUBLISH HELPER
+// ============================================================
+async function publishSceneToRoblox(sess, uid, pid, scene, versionType) {
+  const key = await getApiKey(sess);
+  const vt = versionType === "Published" ? "Published" : "Saved";
+  const fullXml = sceneToRbxlx(scene);
+  // .rbxlx = application/xml. Error 5xx / jaringan dari Roblox dicoba ulang 3x.
+  const bytes = new TextEncoder().encode(fullXml);
+  let status = 0, detail = "";
+  for (let n = 0; n < 3; n++) {
+    if (n) await sleep(n * 1500);
+    try {
+      const r = await fetch(`https://apis.roblox.com/universes/v1/${enc(uid)}/places/${enc(pid)}/versions?versionType=${vt}`, {
+        method: "POST",
+        headers: { "x-api-key": key, "content-type": "application/xml" },
+        body: bytes,
+        signal: AbortSignal.timeout(7000)
+      });
+      const text = await r.text();
+      status = r.status; detail = text.replace(/\s+/g, " ").slice(0, 200);
+      if (r.ok) {
+        let versionNumber = null;
+        try { versionNumber = JSON.parse(text).versionNumber ?? null; } catch { /* abaikan */ }
+        return {
+          ok: true, versionType: vt, versionNumber, place_id: pid, universe_id: uid, size: bytes.length,
+          url: `https://www.roblox.com/games/${pid}`,
+          message: vt === "Saved" ? "Tersimpan sebagai versi Saved (belum live)." : "Dipublikasikan dan sudah live."
+        };
+      }
+    } catch (e) {
+      // Timeout: upload mungkin sudah diterima, jadi jangan kirim dobel
+      status = 0; detail = String(e.message || e).slice(0, 120);
+      break;
+    }
+    if (status < 500) break;
+  }
+  const hint = {
+    0: "Koneksi/timeout ke Roblox. Cek version history place sebelum publish ulang.",
+    401: "API key salah atau kedaluwarsa. Buat key baru.",
+    403: "API key belum punya izin universe-places (write) untuk experience ini.",
+    404: "Place ID / Universe ID tidak ditemukan.",
+    409: "Place ID ini bukan bagian dari Universe ID tersebut."
+  }[status] || (status >= 500 ? "Server Roblox error. Coba lagi nanti atau tes ke place lain." : "Request ditolak Roblox.");
+  throw new Error(`Publish gagal (${status || "tanpa respons"}). ${hint} | uid=${uid} pid=${pid} | ${detail}`);
+}
+
+// ============================================================
+// EXECUTE TOOL
+// ============================================================
+async function userGames(userId) {
+  const out = [];
+  let cursor = "";
+  for (let page = 0; page < 5; page++) {
+    const url = `https://games.roblox.com/v2/users/${enc(userId)}/games?accessFilter=2&limit=50&sortOrder=Desc${cursor ? `&cursor=${enc(cursor)}` : ""}`;
+    const r = await fetch(url, { headers: { accept: "application/json" } });
+    if (!r.ok) throw new Error(`games.roblox.com ${r.status}: ${(await r.text()).slice(0, 300)}`);
+    const j = await r.json();
+    for (const g of j.data || []) if (g.rootPlace?.id) out.push({ name: g.name || "Experience", universeId: String(g.id), placeId: String(g.rootPlace.id) });
+    cursor = j.nextPageCursor || "";
+    if (!cursor) break;
+  }
+  return out;
+}
+async function appSessionUser(appSess) {
+  if (!appSess) throw new Error("session wajib diisi (diisi otomatis oleh app Android).");
+  const s = await store().get(`app-session:${appSess}`, { type: "json" });
+  if (!s) throw new Error("Session tidak valid. Login ulang Roblox di app.");
+  return s;
+}
+
+async function executeTool(name, a, sess) {
+  const allowed = process.env.ALLOWED_UNIVERSE_ID || "";
+  const uid = String(a.universe_id || "").trim();
+  if (["get_universe", "get_place", "datastore_get", "datastore_set", "run_luau", "studio_publish", "studio_publish_saved"].includes(name)) {
+    if (!uid) throw new Error("universe_id wajib diisi.");
+    if (allowed && uid !== allowed) throw new Error("Universe ID ini tidak diizinkan.");
+  }
+  const scope = String(a.scope || "global");
+
+  if (BRIDGE[name]) {
+    const spec = BRIDGE[name];
+    await bridgeGuard(sess);
+    const r = await enqueueWait(sess, spec.action, spec.args(a), spec.wait);
+    return spec.raw && r.status === "success" ? r.result : r;
+  }
+  if (MACROS[name]) {
+    await bridgeGuard(sess);
+    const parts = MACROS[name](a);
+    const r = await enqueueWait(sess, "batch", { parts: parts.map(normPart) }, B);
+    return { ...r, parts: parts.length, ringkasan: `${name} membuat ${parts.length} part.` };
+  }
+
+  switch (name) {
+    case "studio_get_skill": {
+      const k = String(a.name || "").toLowerCase().trim();
+      if (!k) return { skills: Object.entries(SKILLS).map(([n, v]) => ({ name: n, title: v.title })), petunjuk: "Panggil studio_get_skill dengan name." };
+      const sk = SKILLS[k];
+      if (!sk) throw new Error(`Skill tidak ada: ${k}. Pilihan: ${Object.keys(SKILLS).join(", ")}`);
+      return sk.body;
+    }
+    case "studio_builder_prompt": {
+      const map = { house: "house", city: "city", car: "vehicle", vehicle: "vehicle", tree: "house", bridge: "obby", tower: "obby", platformer: "obby", lasertag: "obby" };
+      const k = map[String(a.template || "").toLowerCase()];
+      return [SKILLS.conventions.body, SKILLS.workflow.body, k ? SKILLS[k].body : ""].filter(Boolean).join("\n\n");
+    }
+    case "get_universe": return await robloxWithKey(await getApiKey(sess), `/cloud/v2/universes/${enc(uid)}`);
+    case "get_place": {
+      const pid = String(a.place_id || ""); if (!pid) throw new Error("place_id wajib diisi.");
+      return await robloxWithKey(await getApiKey(sess), `/cloud/v2/universes/${enc(uid)}/places/${enc(pid)}`);
+    }
+    case "datastore_get": {
+      if (!a.datastore || !a.key) throw new Error("datastore dan key wajib diisi.");
+      const q = `?datastoreName=${enc(a.datastore)}&entryKey=${enc(a.key)}&scope=${enc(scope)}`;
+      return await robloxWithKey(await getApiKey(sess), `/cloud/v1/universes/${enc(uid)}/standard-datastores/datastore/entries/entry${q}`);
+    }
+    case "datastore_set": {
+      if (!a.datastore || !a.key) throw new Error("datastore dan key wajib diisi.");
+      JSON.parse(String(a.value));
+      const q = `?datastoreName=${enc(a.datastore)}&entryKey=${enc(a.key)}&scope=${enc(scope)}`;
+      return await robloxWithKey(await getApiKey(sess), `/cloud/v1/universes/${enc(uid)}/standard-datastores/datastore/entries/entry${q}`, { method: "POST", body: String(a.value) });
+    }
+    case "run_luau": {
+      const pid = String(a.place_id || ""); const script = String(a.script || "");
+      if (!pid || !script.trim()) throw new Error("place_id dan script wajib diisi.");
+      const key = await getApiKey(sess);
+      const base = `/cloud/v2/universes/${enc(uid)}/places/${enc(pid)}`;
+      let task = await robloxWithKey(key, `${base}/luau-execution-session-tasks`, { method: "POST", body: JSON.stringify({ script }) });
+      if (!task.path) return task;
+      const t0 = Date.now();
+      while (!["COMPLETE", "FAILED"].includes(task.state) && Date.now() - t0 < 6500) {
+        await sleep(1200);
+        task = await robloxWithKey(key, task.path.startsWith("/") ? task.path : `/cloud/v2/${task.path}`);
+      }
+      if (!["COMPLETE", "FAILED"].includes(task.state)) return { ...task, note: "Belum selesai. Cek lagi dengan get_luau_task." };
+      return task;
+    }
+    case "get_luau_task": {
+      const p = String(a.task_path || "");
+      if (!/^\/?(cloud\/v2\/)?universes\/\d+\/places\/\d+\/luau-execution-session-tasks\//.test(p)) throw new Error("task_path tidak valid.");
+      const full = p.startsWith("/") ? p : (p.startsWith("cloud/") ? `/${p}` : `/cloud/v2/${p}`);
+      const m = full.match(/universes\/(\d+)\//);
+      if (allowed && m && m[1] !== allowed) throw new Error("Universe ID ini tidak diizinkan.");
+      return await robloxWithKey(await getApiKey(sess), full);
+    }
+    case "studio_status": {
+      const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
+      if (!b) return { connected: false, message: "Bridge belum terhubung." };
+      return { connected: Date.now() - (b.lastSeen || 0) < 45000, lastSeen: b.lastSeen || 0, detik_lalu: Math.round((Date.now() - (b.lastSeen || 0)) / 1000) };
+    }
+    case "studio_review_scene": {
+      await bridgeGuard(sess);
+      return reviewScene(await fetchScene(sess));
+    }
+
+    // ===== SAVED VERSIONS (BARU) =====
+    case "studio_save_version": {
+      await bridgeGuard(sess);
+      const scene = await fetchScene(sess);
+      const meta = await saveVersion(sess, String(a.name || ""), scene);
+      return { ok: true, ...meta, message: `Saved "${meta.name}" (${meta.parts} part) pada ${meta.savedAtStr}` };
+    }
+    case "studio_list_saved": {
+      const items = await listSaved(sess);
+      return { ok: true, count: items.length, items };
+    }
+    case "studio_load_saved": {
+      const id = String(a.saved_id || "").trim();
+      if (!id) throw new Error("saved_id wajib diisi.");
+      const s = await getSaved(sess, id);
+      await bridgeGuard(sess);
+      const r = await enqueueWait(sess, "load_saved_scene", { scene: s.scene }, W);
+      return { ok: true, id, name: s.meta.name, parts: (s.scene.parts || []).length, ...r };
+    }
+    case "studio_delete_saved": {
+      const id = String(a.saved_id || "").trim();
+      if (!id) throw new Error("saved_id wajib diisi.");
+      await deleteSaved(sess, id);
+      return { ok: true, message: `Saved ${id} dihapus.` };
+    }
+    case "studio_publish_saved": {
+      await appSessionUser(String(a.session || ""));
+      const pid = String(a.place_id || "").trim();
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid)) throw new Error("universe_id dan place_id harus angka.");
+      const id = String(a.saved_id || "").trim();
+      if (!id) throw new Error("saved_id wajib diisi.");
+      const s = await getSaved(sess, id);
+      const res = await publishSceneToRoblox(sess, uid, pid, s.scene, a.version_type || "Published");
+      return { ...res, saved_id: id, saved_name: s.meta.name, saved_at: s.meta.savedAtStr };
+    }
+
+    // ===== PUBLISH =====
+    case "studio_list_places": {
+      const s = await appSessionUser(String(a.session || ""));
+      return { places: await userGames(s.userId), catatan: "Hanya experience publik dengan root place." };
+    }
+    case "studio_export_rbxlx": {
+      let scene;
+      if (String(a.scene || "").trim()) { try { scene = JSON.parse(String(a.scene)); } catch { throw new Error("scene harus JSON valid."); } }
+      else { await bridgeGuard(sess); scene = await fetchScene(sess); }
+      const xml = sceneToRbxlx(scene);
+      return { xml, size: xml.length };
+    }
+    case "studio_publish": {
+      await appSessionUser(String(a.session || ""));
+      const pid = String(a.place_id || "").trim();
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid)) throw new Error("universe_id dan place_id harus angka.");
+      let scene;
+      if (String(a.scene || "").trim()) { try { scene = JSON.parse(String(a.scene)); } catch { throw new Error("scene harus JSON valid."); } }
+      else { await bridgeGuard(sess); scene = await fetchScene(sess); }
+      return await publishSceneToRoblox(sess, uid, pid, scene, a.version_type || "Saved");
+    }
+    default: throw new Error(`Tool tidak dikenal: ${name}`);
+  }
+}
+
+// ============================================================
+// MCP PROTOCOL
+// ============================================================
+async function mcp(req, pathToken = "") {
+  const s = await session(req, pathToken);
+  const rpc = await body(req, 4 * 1024 * 1024);
+  const id = rpc.id ?? null;
+  const result = (r) => json({ jsonrpc: "2.0", id, result: r });
+  const error = (code, message) => json({ jsonrpc: "2.0", id, error: { code, message } });
+
+  if (rpc.method === "initialize") return result({
+    protocolVersion: PROTOCOL,
+    capabilities: { tools: {}, prompts: {} },
+    serverInfo: { name: "rostudio-netlify", version: VERSION },
+    instructions: "Sebelum membangun, panggil studio_get_skill (mulai dari conventions dan workflow). Pakai tool studio_build_* untuk rumah, pohon, tangga, pagar, jalan; lalu studio_review_scene. Untuk simpan versi: studio_save_version → studio_list_saved → studio_publish_saved."
+  });
+  if (String(rpc.method || "").startsWith("notifications/")) return new Response(null, { status: 202, headers: cors() });
+  if (rpc.method === "ping") return result({});
+  if (rpc.method === "tools/list") return result({ tools: toolList() });
+  if (rpc.method === "prompts/list") return result({ prompts: Object.entries(SKILLS).map(([name, v]) => ({ name, description: v.title })) });
+  if (rpc.method === "prompts/get") {
+    const sk = SKILLS[String(rpc.params?.name || "")];
+    if (!sk) return error(-32602, "Skill tidak ditemukan.");
+    return result({ description: sk.title, messages: [{ role: "user", content: { type: "text", text: sk.body } }] });
+  }
+  if (rpc.method === "tools/call") {
+    try {
+      const out = await executeTool(String(rpc.params?.name || ""), rpc.params?.arguments || {}, s);
+      return result({ content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }], isError: false });
+    } catch (e) {
+      return result({ content: [{ type: "text", text: `ERROR: ${e.message}` }], isError: true });
+    }
+  }
+  return error(-32601, `Method tidak ditemukan: ${rpc.method}`);
+}
+
+// ============================================================
+// ROUTER
+// ============================================================
+export default async (req) => {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() });
+  const url = new URL(req.url);
+  let route = url.searchParams.get("r") || "";
+  let pathToken = "";
+  const pm = url.pathname.match(/\/mcp\/([^/]+)\/?$/);
+  if (pm) { route = "/mcp"; pathToken = decodeURIComponent(pm[1]); }
+  if (!route) route = "/health";
+
+  try {
+    if (route === "/health" && req.method === "GET") return json({ status: "online", server: "RoStudio Netlify MCP", version: VERSION, tools: toolList().map((x) => x.name) });
+
+    if (route === "/auth/register" && req.method === "POST") {
+      await rateLimit(req, "register", 10, 3600 * 1000);
+      const b = await body(req, 4096); const token = newCode(); const deviceId = rand(16);
+      await store().setJSON(`mcp:${token}`, { deviceId, deviceName: String(b.deviceName || "RoStudio Android").slice(0, 80), createdAt: Date.now(), revoked: false, tunnel: false });
+      await store().setJSON(`bridge:${deviceId}`, { connected: false, deviceId, pairToken: rand(24), lastSeen: 0 });
+      return json({ token, deviceId, message: "MCP device token dibuat." });
+    }
+    if (route === "/auth/enable" && req.method === "POST") {
+      const s = await session(req); const b = await body(req, 4096);
+      s.data.tunnel = b.enabled === true;
+      await store().setJSON(`mcp:${s.token}`, s.data);
+      return json({ ok: true, tunnel: s.data.tunnel });
+    }
+    if (route === "/auth/regenerate" && req.method === "POST") {
+      const s = await session(req); const token = newCode();
+      await store().setJSON(`mcp:${token}`, { ...s.data, createdAt: Date.now(), revoked: false });
+      await store().setJSON(`mcp:${s.token}`, { ...s.data, revoked: true });
+      return json({ token, deviceId: s.data.deviceId, message: "Connect Code baru dibuat." });
+    }
+    if (route === "/auth/revoke" && req.method === "POST") {
+      const s = await session(req);
+      await store().setJSON(`mcp:${s.token}`, { ...s.data, revoked: true });
+      return json({ ok: true, message: "Token dicabut." });
+    }
+
+    if (route === "/apikey/set" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4096);
+      const key = String(b.api_key || "").trim();
+      if (!key || key.length < 20) throw httpErr(400, "API Key tidak valid.");
+      await store().setJSON(`apikey:${s.data.deviceId}`, encrypt({ key, createdAt: Date.now() }));
+      return json({ ok: true, message: "API Key tersimpan.", masked: "****" + key.slice(-4) });
+    }
+    if (route === "/apikey/status" && req.method === "GET") {
+      const s = await session(req);
+      const encKey = await store().get(`apikey:${s.data.deviceId}`, { type: "json" });
+      if (!encKey) return json({ has: false });
+      const d = decrypt(encKey);
+      return json({ has: true, masked: "****" + d.key.slice(-4), createdAt: d.createdAt });
+    }
+    if (route === "/apikey/clear" && req.method === "POST") {
+      const s = await session(req);
+      await store().delete(`apikey:${s.data.deviceId}`);
+      return json({ ok: true, message: "API Key dihapus." });
+    }
+
+    // ===== SAVED VERSIONS (BARU) =====
+    if (route === "/saved/list" && req.method === "GET") {
+      const s = await session(req);
+      const items = await listSaved(s);
+      return json({ ok: true, items });
+    }
+    if (route === "/saved/get" && req.method === "GET") {
+      const s = await session(req);
+      const id = String(url.searchParams.get("id") || "").trim();
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      const r = await getSaved(s, id);
+      return json({ ok: true, id, meta: r.meta, scene: r.scene });
+    }
+    if (route === "/saved/save" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4 * 1024 * 1024);
+      const name = String(b.name || "").trim();
+      if (!name) throw httpErr(400, "name wajib diisi.");
+      let scene;
+      if (typeof b.scene === "string" && b.scene.trim()) { try { scene = JSON.parse(b.scene); } catch { throw httpErr(400, "scene bukan JSON valid."); } }
+      else if (b.scene && typeof b.scene === "object") scene = b.scene;
+      else throw httpErr(400, "scene wajib diisi.");
+      const meta = await saveVersion(s, name, scene);
+      return json({ ok: true, ...meta });
+    }
+    if (route === "/saved/delete" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4096);
+      const id = String(b.id || "").trim();
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      await deleteSaved(s, id);
+      return json({ ok: true });
+    }
+    if (route === "/saved/publish" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4096);
+      const id = String(b.id || "").trim();
+      const uid2 = String(b.universe_id || "").trim();
+      const pid = String(b.place_id || "").trim();
+      const vt = b.version_type === "Saved" ? "Saved" : "Published";
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
+      await appSessionUser(String(b.session || ""));
+      const saved = await getSaved(s, id);
+      const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt);
+      return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
+    }
+
+    if (route === "/mcp" && req.method === "POST") return await mcp(req, pathToken);
+    if (route === "/mcp") return json({ error: "Method not allowed" }, 405, { allow: "POST" });
+    if (route === "/bridge/info" && req.method === "GET") {
+      const s = await session(req); const b = await store().get(`bridge:${s.data.deviceId}`, { type: "json" });
+      return json({ deviceId: s.data.deviceId, pairToken: b?.pairToken || null, connected: !!b?.connected, lastSeen: b?.lastSeen || 0, tunnel: s.data.tunnel === true });
+    }
+    if (route === "/bridge/poll" && req.method === "GET") {
+      const pair = url.searchParams.get("pair") || ""; const deviceId = url.searchParams.get("device") || "";
+      const b = await store().get(`bridge:${deviceId}`, { type: "json" });
+      if (!b || !eq(pair, b.pairToken)) return json({ error: "Pair token salah." }, 401);
+      b.connected = true; b.lastSeen = Date.now(); await store().setJSON(`bridge:${deviceId}`, b);
+      const listed = await store().list({ prefix: `bridgeq:${deviceId}:` });
+      const keys = listed.blobs.map((x) => x.key).sort().slice(0, 15);
+      const commands = [];
+      for (const key of keys) {
+        const cmd = await store().get(key, { type: "json" });
+        await store().delete(key);
+        if (!cmd || cmd.status !== "sent") continue;
+        if (Date.now() - (cmd.createdAt || 0) > 120000) continue;
+        commands.push(cmd);
+      }
+      return json({ ok: true, commands });
+    }
+    if (route === "/bridge/result" && req.method === "POST") {
+      const b = await body(req, 1024 * 1024);
+      const state = await store().get(`bridge:${b.deviceId}`, { type: "json" });
+      if (!state || !eq(b.pairToken, state.pairToken)) return json({ error: "Pair token salah." }, 401);
+      if (b.commandId) {
+        await store().setJSON(`bridge-result:${b.commandId}`, { status: b.ok ? "success" : "error", result: String(b.result ?? "").slice(0, 900000), at: Date.now() });
+      }
+      state.connected = true; state.lastSeen = Date.now(); await store().setJSON(`bridge:${b.deviceId}`, state);
+      return json({ ok: true });
+    }
+    if (route === "/log/crash" && req.method === "POST") {
+      await rateLimit(req, "crash", 20, 3600 * 1000);
+      const b = await body(req, 8192);
+      await store().setJSON(`crash:${Date.now()}:${rand(4)}`, { trace: String(b.trace || "").slice(0, 4000), device: String(b.device || "").slice(0, 80), ts: Number(b.ts) || 0, at: Date.now() });
+      return json({ ok: true });
+    }
+    return json({ error: "Route tidak ditemukan." }, 404);
+  } catch (e) { return json({ error: e.message || String(e) }, e.status || 400); }
+};
