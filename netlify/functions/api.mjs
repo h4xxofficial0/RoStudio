@@ -1,16 +1,18 @@
 // ============================================================
-// RoStudio API v4.4.0
+// RoStudio API v4.4.2
 //  - API Key Roblox per-user (encrypted di Netlify Blob)
 //  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
 //  - hasil tool bridge dikembalikan ke AI
 //  - tool makro, review scene, skill registry
-//  - BARU: /publish/raw = upload file .rbxl asli apa adanya
+//  - BARU: /publish/raw = upload file .rbxl asli apa adanya (jalur JSON kecil)
+//  - Android mengunggah file .rbxl hingga 20 MiB langsung secara streaming ke Roblox Open Cloud
 //  - BARU: export script/remote sesuai parent, GUI ikut ter-export
 // ============================================================
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-const VERSION = "4.4.0";
+const VERSION = "4.4.1";
+const MAX_SCENE_XML_BYTES = 2.5 * 1024 * 1024; // Keep MCP XML response under serverless response limits; raw .rbxl files use native 20 MiB streaming.
 const PROTOCOL = "2025-03-26";
 const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
 const enc = (s) => encodeURIComponent(String(s));
@@ -1341,7 +1343,9 @@ async function executeTool(name, a, sess) {
       if (String(a.scene || "").trim()) { try { scene = JSON.parse(String(a.scene)); } catch { throw new Error("scene harus JSON valid."); } }
       else { await bridgeGuard(sess); scene = await fetchScene(sess); }
       const xml = sceneToRbxlx(scene);
-      return { xml, size: xml.length };
+      const size = Buffer.byteLength(xml, "utf8");
+      if (size > MAX_SCENE_XML_BYTES) throw new Error("Export .rbxlx dari scene editor melebihi batas respons server. Untuk file project asli sampai 20 MB, gunakan Export Project > File Asli (.rbxl).");
+      return { xml, size, format: "rbxlx", maxBytes: MAX_SCENE_XML_BYTES };
     }
     case "studio_publish": {
       await appSessionUser(String(a.session || ""));
@@ -1447,6 +1451,14 @@ export default async (req) => {
       const d = decrypt(encKey);
       return json({ has: true, masked: "****" + d.key.slice(-4), createdAt: d.createdAt });
     }
+    if (route === "/apikey/reveal" && req.method === "GET") {
+      // Dipakai app untuk upload File Asli besar langsung ke Roblox (tanpa batas 6 MB Netlify)
+      const s = await session(req);
+      await rateLimit(req, "reveal", 30, 3600 * 1000);
+      const encKey = await store().get(`apikey:${s.data.deviceId}`, { type: "json" });
+      if (!encKey) throw httpErr(404, "API Key Roblox belum di-set.");
+      return json({ key: decrypt(encKey).key });
+    }
     if (route === "/apikey/clear" && req.method === "POST") {
       const s = await session(req);
       await store().delete(`apikey:${s.data.deviceId}`);
@@ -1502,6 +1514,9 @@ export default async (req) => {
     }
 
     // ===== PUBLISH FILE ASLI (.rbxl apa adanya) =====
+    // Large files (up to 20 MiB) are streamed by MainActivity directly to Roblox
+    // using the stored Open Cloud key. This JSON/base64 fallback is intentionally
+    // limited by the serverless request-body ceiling and is not the large-file path.
     if (route === "/publish/raw" && req.method === "POST") {
       const s = await session(req);
       const b = await body(req, 6 * 1024 * 1024);
