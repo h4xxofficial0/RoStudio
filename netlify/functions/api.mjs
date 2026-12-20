@@ -1,14 +1,16 @@
 // ============================================================
-// RoStudio API v4.3.0
+// RoStudio API v4.4.0
 //  - API Key Roblox per-user (encrypted di Netlify Blob)
 //  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
 //  - hasil tool bridge dikembalikan ke AI
 //  - tool makro, review scene, skill registry
+//  - BARU: /publish/raw = upload file .rbxl asli apa adanya
+//  - BARU: export script/remote sesuai parent, GUI ikut ter-export
 // ============================================================
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-const VERSION = "4.3.0";
+const VERSION = "4.4.0";
 const PROTOCOL = "2025-03-26";
 const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
 const enc = (s) => encodeURIComponent(String(s));
@@ -305,7 +307,7 @@ while hum.Health > 0 do
   task.wait(0.2)
 end` }
 });
-SKILLS.gui.body += "\n- Export/publish dari app belum membawa objek GUI: buat GUI lewat LocalScript (Instance.new).";
+SKILLS.gui.body += "\n- GUI buatan app (ScreenGui/Frame/TextLabel/TextButton dasar) ikut ter-export dan ter-publish. Untuk UI kompleks atau animasi tetap buat lewat LocalScript (Instance.new).";
 SKILLS.obby.body = SKILLS.obby.body.replace("atribut KillBrick=true + Script", "nama diawali Kill_ + skill obby_script");
 SKILLS.workflow.body += "\n8. Sebelum selesai cek skill quality. Simpan hasil dengan studio_export_file.";
 
@@ -376,7 +378,7 @@ Object.assign(SKILLS, {
 - Kekacauan terkontrol: batu/pohon/kotak acak boleh, tapi jaga ruang jalan bersih.
 - Ritme: selang-seling ruang sempit dan lapang; beri titik istirahat setiap 30-40 detik jalan.
 Selalu bangun per Model, nama jelas, lalu studio_review_scene.` },
-  modern_ui: { title: "UI modern lewat LocalScript (GUI tidak ikut ter-export dari app)", body: String.raw`UI dibuat dengan LocalScript di StarterPlayer, bukan objek GUI di app.
+  modern_ui: { title: "UI modern lewat LocalScript (untuk UI kompleks)", body: String.raw`UI kompleks dibuat dengan LocalScript di StarterPlayer. GUI dasar dari app (studio_create_gui) juga ikut ter-export.
 Gaya modern: sudut bulat (UICorner 12-16), garis tipis (UIStroke 1px transparan), gradasi halus, padding 12, font GothamBold judul / Gotham isi, kontras tinggi, animasi Tween 0.2 detik.
 Skala: pakai Scale + UIAspectRatioConstraint, bukan pixel tetap; sisakan safe area atas 40px untuk HP.
 Contoh tombol:
@@ -798,7 +800,7 @@ function toolList() {
     { name: "studio_measure", description: "Jarak 2 part.", inputSchema: ns({ part1: { type: "string" }, part2: { type: "string" } }, ["part1", "part2"]) },
     { name: "studio_set_camera", description: "Atur kamera editor.", inputSchema: ns({ x: { type: "number" }, y: { type: "number" }, z: { type: "number" }, distance: { type: "number" }, theta: { type: "number" }, phi: { type: "number" } }) },
     { name: "studio_preview_scene", description: "Mode preview.", inputSchema: ns({}) },
-    // ===== SAVED VERSIONS (BARU) =====
+    // ===== SAVED VERSIONS =====
     { name: "studio_save_version", description: "Simpan scene aktif ke SAVED version dengan nama + tanggal. Bisa dipublish jadi Published lewat studio_publish_saved.", inputSchema: ns({ name: { type: "string", description: "Nama saved, mis. 'Rumah v1'" } }, ["name"]) },
     { name: "studio_list_saved", description: "Daftar Saved version (nama, tanggal, jumlah part/script).", inputSchema: ns({}) },
     { name: "studio_load_saved", description: "Muat Saved version ke editor (by id).", inputSchema: ns({ saved_id: { type: "string" } }, ["saved_id"]) },
@@ -970,7 +972,7 @@ async function fetchScene(sess) {
 }
 
 // ============================================================
-// SAVED HELPERS (BARU)
+// SAVED HELPERS
 // ============================================================
 const savedKey = (deviceId, id) => `saved:${deviceId}:${id}`;
 const savedIndexKey = (deviceId, id) => `saved-idx:${deviceId}:${id}`;
@@ -1015,7 +1017,7 @@ async function deleteSaved(sess, id) {
 }
 
 // ============================================================
-// RBXLX EXPORT
+// RBXLX EXPORT (v4.4: script/remote sesuai parent, GUI ikut)
 // ============================================================
 const BRICK = {
   "Bright blue": "#0d69ac", "Bright red": "#c4281c", "Bright green": "#4b974b", "Bright yellow": "#f5cd30",
@@ -1026,9 +1028,25 @@ const BRICK = {
   "Earth green": "#3a7d44", "Sand yellow": "#d8c48a", "Pastel yellow": "#fff59d", "Pastel blue": "#a3d5ff"
 };
 const MAT_ID = { Plastic: 256, SmoothPlastic: 272, Neon: 288, Wood: 512, Concrete: 816, Metal: 1088, Grass: 1280, Ice: 1536, Glass: 1568, ForceField: 1584 };
-const escapeXml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const BAD_XML = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+const escapeXml = (s) => String(s).replace(BAD_XML, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const fx = (v) => { let x = Number(v); if (!Number.isFinite(x)) x = 0; x = Math.round(x * 1e5) / 1e5; if (Object.is(x, -0)) x = 0; return x.toFixed(5).replace(/\.?0+$/, ""); };
-const cdata = (s) => String(s ?? "").replace(/]]>/g, "]]]]><![CDATA[>");
+const cdata = (s) => String(s ?? "").replace(BAD_XML, "").replace(/]]>/g, "]]]]><![CDATA[>");
+
+const SCRIPT_TYPES = ["Script", "LocalScript", "ModuleScript"];
+const SVC_ANY = ["Workspace", "ServerScriptService", "ReplicatedStorage", "ReplicatedFirst", "ServerStorage", "StarterGui", "StarterPack"];
+function scriptTarget(s) {
+  const t = SCRIPT_TYPES.includes(s.type) ? s.type : "Script";
+  let p = String(s.parent || "");
+  if (p === "StarterPlayerScripts") p = "StarterPlayer";
+  if (t === "Script") return p === "Workspace" ? ["Workspace", null] : ["ServerScriptService", null];
+  if (t === "LocalScript") {
+    if (p === "StarterCharacterScripts") return ["StarterPlayer", "StarterCharacterScripts"];
+    if (["StarterGui", "StarterPack", "ReplicatedFirst"].includes(p)) return [p, null];
+    return ["StarterPlayer", "StarterPlayerScripts"];
+  }
+  return SVC_ANY.includes(p) ? [p, null] : ["ReplicatedStorage", null];
+}
 
 function sceneToRbxlx(scene) {
   let n = 0;
@@ -1036,6 +1054,7 @@ function sceneToRbxlx(scene) {
   const parts = Array.isArray(scene.parts) ? scene.parts : [];
   const scripts = Array.isArray(scene.scripts) ? scene.scripts : [];
   const remotes = Array.isArray(scene.remotes) ? scene.remotes : [];
+  const guis = Array.isArray(scene.guis) ? scene.guis : [];
 
   const partOne = (p) => {
     const sz = vec(p.size, [4, 1, 2]), pos = vec(p.pos ?? p.position, [0, 5, 0]);
@@ -1063,51 +1082,78 @@ function sceneToRbxlx(scene) {
   const partXml = [...groups].map(([g, list]) => { const x = list.map(partOne).join("\n"); return g ? `<Item class="Model" referent="${ref()}"><Properties><string name="Name">${escapeXml(g)}</string></Properties>${x}</Item>` : x; }).join("\n");
 
   const scriptItem = (s) => {
-    const cls = ["Script", "LocalScript", "ModuleScript"].includes(s.type) ? s.type : "Script";
+    const cls = SCRIPT_TYPES.includes(s.type) ? s.type : "Script";
     return `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(s.name || "Script")}</string><ProtectedString name="Source"><![CDATA[${cdata(s.source)}]]></ProtectedString></Properties></Item>`;
   };
-  const serverScripts = scripts.filter((s) => s.type !== "LocalScript" && s.type !== "ModuleScript").map(scriptItem).join("\n");
-  const localScripts = scripts.filter((s) => s.type === "LocalScript").map(scriptItem).join("\n");
-  const moduleScripts = scripts.filter((s) => s.type === "ModuleScript").map(scriptItem).join("\n");
-  const remoteXml = remotes.map((r) => {
+  const inner = { Workspace: partXml };
+  const add = (svc, xml) => { inner[svc] = (inner[svc] || "") + xml + "\n"; };
+  let spScripts = "", spChar = "";
+  for (const s of scripts) {
+    const [svc, sub] = scriptTarget(s);
+    if (svc === "StarterPlayer") { if (sub === "StarterCharacterScripts") spChar += scriptItem(s) + "\n"; else spScripts += scriptItem(s) + "\n"; }
+    else add(svc, scriptItem(s));
+  }
+  for (const r of remotes) {
     const cls = ["RemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction"].includes(r.type) ? r.type : "RemoteEvent";
-    return `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(r.name || cls)}</string></Properties></Item>`;
-  }).join("\n");
+    const svc = ["ReplicatedStorage", "ServerStorage", "Workspace"].includes(r.parent) ? r.parent : "ReplicatedStorage";
+    add(svc, `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(r.name || cls)}</string></Properties></Item>`);
+  }
 
-  const svc = (cls, inner) => `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${cls}</string></Properties>${inner}</Item>`;
+  // GUI buatan app: ScreenGui asli + anak-anak, sisanya dibungkus ScreenGui "RoStudioUI"
+  const udim2 = (s) => { const v = (String(s || "").match(/-?\d*\.?\d+/g) || []).map(Number); return { xs: v[0] || 0, xo: v[1] || 0, ys: v[2] || 0, yo: v[3] || 0 }; };
+  const u2 = (name, s) => { const d = udim2(s); return `<UDim2 name="${name}"><XS>${fx(d.xs)}</XS><XO>${Math.round(d.xo)}</XO><YS>${fx(d.ys)}</YS><YO>${Math.round(d.yo)}</YO></UDim2>`; };
+  const c3 = (name, h) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(h || ""));
+    const v = m ? parseInt(m[1], 16) : 0;
+    return `<Color3 name="${name}"><R>${fx(((v >> 16) & 255) / 255)}</R><G>${fx(((v >> 8) & 255) / 255)}</G><B>${fx((v & 255) / 255)}</B></Color3>`;
+  };
+  const GUI_CLS = ["Frame", "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton", "ScrollingFrame"];
+  const guiItem = (g) => {
+    const t = GUI_CLS.includes(g.type) ? g.type : "Frame";
+    const txt = ["TextLabel", "TextButton", "TextBox"].includes(t);
+    return `<Item class="${t}" referent="${ref()}"><Properties><string name="Name">${escapeXml(g.name || t)}</string>${u2("Size", g.size || "{0,200},{0,80}")}${u2("Position", g.position || "{0,20},{0,20}")}${c3("BackgroundColor3", g.backgroundColor || "#1e2026")}<int name="BorderSizePixel">0</int>${txt ? `<string name="Text">${escapeXml(g.text || "")}</string>${c3("TextColor3", g.textColor || "#ffffff")}<bool name="TextScaled">true</bool>` : ""}</Properties></Item>`;
+  };
+  const screens = guis.filter((g) => g.type === "ScreenGui");
+  const loose = guis.filter((g) => g.type !== "ScreenGui");
+  let guiXml = screens.map((g) => `<Item class="ScreenGui" referent="${ref()}"><Properties><string name="Name">${escapeXml(g.name || "ScreenGui")}</string><bool name="ResetOnSpawn">false</bool></Properties></Item>`).join("\n");
+  if (loose.length) guiXml += `\n<Item class="ScreenGui" referent="${ref()}"><Properties><string name="Name">RoStudioUI</string><bool name="ResetOnSpawn">false</bool></Properties>${loose.map(guiItem).join("")}</Item>`;
+  if (guiXml.trim()) add("StarterGui", guiXml);
+
+  const svc = (cls, body) => `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${cls}</string></Properties>${body}</Item>`;
+  const wsExtra = `<Item class="Camera" referent="${ref()}"><Properties><string name="Name">Camera</string></Properties></Item><Item class="Terrain" referent="${ref()}"><Properties><string name="Name">Terrain</string></Properties></Item>`;
+  const spBody = (spScripts ? `<Item class="StarterPlayerScripts" referent="${ref()}"><Properties><string name="Name">StarterPlayerScripts</string></Properties>${spScripts}</Item>` : "") +
+    (spChar ? `<Item class="StarterCharacterScripts" referent="${ref()}"><Properties><string name="Name">StarterCharacterScripts</string></Properties>${spChar}</Item>` : "");
   return `<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
-${svc("Workspace", `<Item class="Camera" referent="${ref()}"><Properties><string name="Name">Camera</string></Properties></Item><Item class="Terrain" referent="${ref()}"><Properties><string name="Name">Terrain</string></Properties></Item>` + partXml)}
-${svc("ServerScriptService", serverScripts)}
-${svc("ReplicatedStorage", moduleScripts + remoteXml)}
-${svc("StarterPlayer", `<Item class="StarterPlayerScripts" referent="${ref()}"><Properties><string name="Name">StarterPlayerScripts</string></Properties>${localScripts}</Item>`)}
+${svc("Workspace", wsExtra + (inner.Workspace || ""))}
+${svc("ServerScriptService", inner.ServerScriptService || "")}
+${svc("ReplicatedStorage", inner.ReplicatedStorage || "")}
+${svc("ReplicatedFirst", inner.ReplicatedFirst || "")}
+${svc("StarterPlayer", spBody)}
 ${svc("Lighting", "")}
 ${svc("Players", "")}
-${svc("StarterGui", "")}
-${svc("StarterPack", "")}
-${svc("ServerStorage", "")}
+${svc("StarterGui", inner.StarterGui || "")}
+${svc("StarterPack", inner.StarterPack || "")}
+${svc("ServerStorage", inner.ServerStorage || "")}
 ${svc("SoundService", "")}
 ${svc("Teams", "")}
 </roblox>`;
 }
 
 // ============================================================
-// PUBLISH HELPER
+// PUBLISH HELPER (dipakai scene editor, Saved, dan File Asli)
 // ============================================================
-async function publishSceneToRoblox(sess, uid, pid, scene, versionType) {
+async function uploadPlace(sess, uid, pid, bytes, ctype, versionType) {
   const key = await getApiKey(sess);
   const vt = versionType === "Published" ? "Published" : "Saved";
-  const fullXml = sceneToRbxlx(scene);
-  // .rbxlx = application/xml. Error 5xx / jaringan dari Roblox dicoba ulang 3x.
-  const bytes = new TextEncoder().encode(fullXml);
   let status = 0, detail = "";
   for (let n = 0; n < 3; n++) {
     if (n) await sleep(n * 1500);
     try {
       const r = await fetch(`https://apis.roblox.com/universes/v1/${enc(uid)}/places/${enc(pid)}/versions?versionType=${vt}`, {
         method: "POST",
-        headers: { "x-api-key": key, "content-type": "application/xml" },
+        headers: { "x-api-key": key, "content-type": ctype },
         body: bytes,
-        signal: AbortSignal.timeout(7000)
+        signal: AbortSignal.timeout(9000)
       });
       const text = await r.text();
       status = r.status; detail = text.replace(/\s+/g, " ").slice(0, 200);
@@ -1135,6 +1181,10 @@ async function publishSceneToRoblox(sess, uid, pid, scene, versionType) {
     409: "Place ID ini bukan bagian dari Universe ID tersebut."
   }[status] || (status >= 500 ? "Server Roblox error. Coba lagi nanti atau tes ke place lain." : "Request ditolak Roblox.");
   throw new Error(`Publish gagal (${status || "tanpa respons"}). ${hint} | uid=${uid} pid=${pid} | ${detail}`);
+}
+async function publishSceneToRoblox(sess, uid, pid, scene, versionType) {
+  const bytes = new TextEncoder().encode(sceneToRbxlx(scene));
+  return await uploadPlace(sess, uid, pid, bytes, "application/xml", versionType);
 }
 
 // ============================================================
@@ -1245,7 +1295,7 @@ async function executeTool(name, a, sess) {
       return reviewScene(await fetchScene(sess));
     }
 
-    // ===== SAVED VERSIONS (BARU) =====
+    // ===== SAVED VERSIONS =====
     case "studio_save_version": {
       await bridgeGuard(sess);
       const scene = await fetchScene(sess);
@@ -1311,7 +1361,7 @@ async function executeTool(name, a, sess) {
 // ============================================================
 async function mcp(req, pathToken = "") {
   const s = await session(req, pathToken);
-  const rpc = await body(req, 4 * 1024 * 1024);
+  const rpc = await body(req, 5.5 * 1024 * 1024);
   const id = rpc.id ?? null;
   const result = (r) => json({ jsonrpc: "2.0", id, result: r });
   const error = (code, message) => json({ jsonrpc: "2.0", id, error: { code, message } });
@@ -1403,7 +1453,7 @@ export default async (req) => {
       return json({ ok: true, message: "API Key dihapus." });
     }
 
-    // ===== SAVED VERSIONS (BARU) =====
+    // ===== SAVED VERSIONS =====
     if (route === "/saved/list" && req.method === "GET") {
       const s = await session(req);
       const items = await listSaved(s);
@@ -1418,7 +1468,7 @@ export default async (req) => {
     }
     if (route === "/saved/save" && req.method === "POST") {
       const s = await session(req);
-      const b = await body(req, 4 * 1024 * 1024);
+      const b = await body(req, 5.5 * 1024 * 1024);
       const name = String(b.name || "").trim();
       if (!name) throw httpErr(400, "name wajib diisi.");
       let scene;
@@ -1449,6 +1499,23 @@ export default async (req) => {
       const saved = await getSaved(s, id);
       const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt);
       return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
+    }
+
+    // ===== PUBLISH FILE ASLI (.rbxl apa adanya) =====
+    if (route === "/publish/raw" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 6 * 1024 * 1024);
+      const uid2 = String(b.universe_id || "").trim();
+      const pid = String(b.place_id || "").trim();
+      const vt = b.version_type === "Saved" ? "Saved" : "Published";
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
+      const allowed = process.env.ALLOWED_UNIVERSE_ID || "";
+      if (allowed && uid2 !== allowed) throw httpErr(403, "Universe ID ini tidak diizinkan.");
+      await appSessionUser(String(b.session || ""));
+      const bytes = Buffer.from(String(b.data_b64 || ""), "base64");
+      if (bytes.length < 64 || bytes.subarray(0, 8).toString("latin1") !== "<roblox!") throw httpErr(400, "File bukan .rbxl yang valid.");
+      const res = await uploadPlace(s, uid2, pid, bytes, "application/octet-stream", vt);
+      return json({ ...res, source: "raw_rbxl" });
     }
 
     if (route === "/mcp" && req.method === "POST") return await mcp(req, pathToken);
