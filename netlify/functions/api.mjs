@@ -8,7 +8,7 @@
 //  - /publish/raw = upload file .rbxl asli apa adanya (jalur JSON kecil)
 //  - Android mengunggah file .rbxl hingga 20 MiB langsung secara streaming ke Roblox Open Cloud
 //  - export script/remote sesuai parent, GUI ikut ter-export
-//  - MeshEngine v2: weld, cull, smooth normals, closedLoop, closeCap, mesh_edit, mesh_info
+//  - MeshEngine v3: revolve/tube/extrude, merge Block, fix closedLoop/rotate/translate, weld, cull, smooth normals, closedLoop, closeCap, mesh_edit, mesh_info
 // ============================================================
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
@@ -735,7 +735,7 @@ function reviewScene(scene) {
 }
 
 // ============================================================
-// MESH ENGINE v2
+// MESH ENGINE v3
 // ============================================================
 const MAX_TRI = 1500;
 const vsub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -803,7 +803,7 @@ function loftTris(rings, detail = 2, closeCap = true, closedLoop = false) {
       })));
     }
   }
-  if (!closedLoop) S.push(rings[rings.length - 1]);
+  S.push(closedLoop ? S[0] : rings[rings.length - 1]); // closedLoop: sambung balik ke ring awal
 
   const tris = [];
   for (let s = 0; s < S.length - 1; s++) {
@@ -899,6 +899,160 @@ function loftMesh(a) {
   };
 }
 
+// ===== MeshPart asli: GLB + upload Open Cloud =====
+const MESHPART_MAX_TRI = 20000;
+
+// GLB multi-mesh: normal halus + UV; sudut lebih tajam dari creaseDeg tetap tajam
+function buildGlb(list, creaseDeg = 45) {
+  const limit = Math.cos(creaseDeg * Math.PI / 180);
+  const gltf = { asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: [] }], nodes: [], meshes: [], bufferViews: [], accessors: [] };
+  const chunks = [];
+  let offset = 0;
+  const add = (rows, type, extra = {}) => {
+    const buf = Buffer.from(new Float32Array(rows.flat()).buffer);
+    gltf.bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: buf.length });
+    gltf.accessors.push({ bufferView: gltf.bufferViews.length - 1, componentType: 5126, count: rows.length, type, ...extra });
+    chunks.push(buf);
+    offset += buf.length;
+    return gltf.accessors.length - 1;
+  };
+  list.forEach((part, index) => {
+    const v = part.mesh.v, size = part.size;
+    const P = [];
+    for (let i = 0; i < v.length; i += 3) P.push([0, 1, 2].map((k) => v[i + k] * size[k]));
+    const face = [], near = new Map();
+    for (let i = 0; i + 2 < P.length; i += 3) {
+      const n = cross(vsub(P[i + 1], P[i]), vsub(P[i + 2], P[i]));
+      face.push(n);
+      for (let k = 0; k < 3; k++) {
+        const key = weldKey(P[i + k], 1e2);
+        if (!near.has(key)) near.set(key, []);
+        near.get(key).push(n);
+      }
+    }
+    const normals = P.map((p, i) => {
+      const own = unit(face[Math.floor(i / 3)]);
+      return unit(near.get(weldKey(p, 1e2)).filter((n) => dot(unit(n), own) >= limit).reduce(vadd, [0, 0, 0]));
+    });
+    // UV proyeksi kotak, 4 stud per ubin
+    const uvs = P.map((p, i) => {
+      const n = face[Math.floor(i / 3)].map(Math.abs);
+      const [a, b] = n[0] >= n[1] && n[0] >= n[2] ? [2, 1] : n[1] >= n[2] ? [0, 2] : [0, 1];
+      return [p[a] / 4, -p[b] / 4];
+    });
+    const { lo, hi } = computeBBox([P]);
+    const attributes = {
+      POSITION: add(P, "VEC3", { min: lo.map(Math.fround), max: hi.map(Math.fround) }),
+      NORMAL: add(normals, "VEC3"),
+      TEXCOORD_0: add(uvs, "VEC2")
+    };
+    gltf.meshes.push({ name: part.name, primitives: [{ attributes }] });
+    gltf.nodes.push({ mesh: index, name: part.name, translation: part.pos });
+    gltf.scenes[0].nodes.push(index);
+  });
+  gltf.buffers = [{ byteLength: offset }];
+  let js = Buffer.from(JSON.stringify(gltf), "utf8");
+  js = Buffer.concat([js, Buffer.alloc((4 - (js.length % 4)) % 4, 0x20)]);
+  const u32 = (...n) => Buffer.from(new Uint32Array(n).buffer);
+  const bin = Buffer.concat(chunks);
+  return Buffer.concat([
+    u32(0x46546c67, 2, 12 + 8 + js.length + 8 + bin.length),
+    u32(js.length, 0x4e4f534a), js,
+    u32(bin.length, 0x004e4942), bin
+  ]);
+}
+
+// parts[] + repeat (keliling sumbu Y) + mirrorX jadi daftar mesh siap ekspor
+function buildModel(a) {
+  const specs = Array.isArray(a.parts) && a.parts.length ? a.parts : [a];
+  const out = [];
+  specs.forEach((spec, i) => {
+    const rings = spec.kind ? shapeRings(spec) : spec.rings;
+    const repeat = Math.round(Math.min(16, Math.max(1, Number(spec.repeat) || 1)));
+    for (let r = 0; r < repeat; r++) {
+      for (const mirror of spec.mirrorX ? [1, -1] : [1]) {
+        if (out.length >= 40) throw new Error("Maksimal 40 MeshPart per model.");
+        const t = (r / repeat) * Math.PI * 2, c = Math.cos(t), sn = Math.sin(t);
+        const moved = rings?.map((ring) => ring.map((p) => {
+          if (r === 0 && mirror === 1) return p;
+          const x = p[0] * mirror;
+          return [x * c + p[2] * sn, p[1], -x * sn + p[2] * c];
+        }));
+        out.push(loftMesh({
+          ...spec, rings: moved,
+          name: `${spec.name || a.name || "Mesh"}_${out.length + 1}`,
+          closedLoop: spec.kind === "torus" || spec.closedLoop,
+          detail: spec.detail ?? (spec.kind ? 1 : 3)
+        }));
+      }
+    }
+  });
+  return out;
+}
+
+async function uploadMeshPart(a, sess) {
+  const key = await getApiKey(sess);
+  const call = async (path, init = {}) => {
+    const r = await fetch(`https://apis.roblox.com/assets/v1/${path}`, { ...init, headers: { "x-api-key": key } });
+    const t = await r.text();
+    if (!r.ok) throw new Error(`Roblox Assets API ${r.status}: ${t.slice(0, 600)}`);
+    return JSON.parse(t);
+  };
+  const jobKey = (id) => `meshjob:${sess.data.deviceId}:${id}`;
+
+  let op, info;
+  if (a.operationId) {
+    info = (await store().get(jobKey(a.operationId), { type: "json" })) || {};
+    op = await call(`operations/${enc(a.operationId)}`);
+  } else {
+    // creatorId cukup diisi sekali, lalu diingat
+    const saved = await store().get(`creator:${sess.data.deviceId}`, { type: "json" });
+    const creator = a.creatorId ? { id: String(a.creatorId), isGroup: a.isGroup === true } : saved;
+    if (!creator || !/^\d+$/.test(creator.id)) throw new Error("creatorId wajib sekali saja (UserId, atau GroupId bila isGroup=true).");
+    const list = buildModel(a);
+    const tris = list.map((p) => p.mesh.v.length / 9);
+    if (Math.max(...tris) > MESHPART_MAX_TRI) throw new Error(`Satu mesh maks ${MESHPART_MAX_TRI} segitiga. Turunkan detail/sides.`);
+    const name = String(a.name || "Model").slice(0, 50);
+    const form = new FormData();
+    form.append("request", JSON.stringify({
+      assetType: "Model", displayName: name, description: "Dibuat dengan RoStudio",
+      creationContext: { creator: creator.isGroup ? { groupId: creator.id } : { userId: creator.id } }
+    }));
+    form.append("fileContent", new Blob([buildGlb(list, num(a.creaseAngle, 45))], { type: "model/gltf-binary" }), "mesh.glb");
+    op = await call("assets", { method: "POST", body: form });
+    await store().setJSON(`creator:${sess.data.deviceId}`, creator);
+    info = {
+      name, meshpart: list.length, segitiga: tris.reduce((x, y) => x + y, 0),
+      data: list.map((p) => ({ n: p.name, s: p.size, p: p.pos, c: p.color, m: p.material, t: p.tr }))
+    };
+  }
+
+  const { data, ...summary } = info;
+  const opId = op.operationId || String(op.path || "").split("/").pop();
+  if (data) await store().setJSON(jobKey(opId), info);
+  for (let i = 0; !op.done && i < 4; i++) { await sleep(1200); op = await call(`operations/${enc(opId)}`); }
+  if (!op.done) return { ...summary, status: "diproses", operationId: opId, note: "Panggil lagi dengan operationId ini." };
+  if (op.error) throw new Error(`Upload ditolak: ${op.error.message || JSON.stringify(op.error)}`);
+  const assetId = op.response?.assetId;
+  const f = (x) => x.map((n) => Math.round(n * 1000) / 1000).join(",");
+  const rows = (data || []).map((d) =>
+    `  {${JSON.stringify(d.n)},Vector3.new(${f(d.s)}),Vector3.new(${f(d.p)}),${JSON.stringify(d.c)},${JSON.stringify(d.m)},${d.t}},`);
+  const commandBar = [
+    `local model = game:GetService("InsertService"):LoadAsset(${assetId})`,
+    `model.Name = ${JSON.stringify(summary.name || "Model")}`,
+    `local data = {`, ...rows, `}`,
+    `for _, d in data do`,
+    `  local m = model:FindFirstChild(d[1], true)`,
+    `  if m and m:IsA("MeshPart") then`,
+    `    m.Size, m.CFrame, m.Color, m.Material = d[2], CFrame.new(d[3]), BrickColor.new(d[4]).Color, Enum.Material[d[5]]`,
+    `    m.Transparency, m.Anchored = d[6], true`,
+    `  else warn("Tidak ketemu: " .. d[1]) end`,
+    `end`,
+    `model.Parent = workspace`
+  ].join("\n");
+  return { ...summary, status: "selesai", assetId, commandBar };
+}
+
 function meshMat([x, y, z]) {
   const k = Math.PI / 180;
   const a = Math.cos(x * k), b = Math.sin(x * k), c = Math.cos(y * k), d = Math.sin(y * k), e = Math.cos(z * k), f = Math.sin(z * k);
@@ -926,6 +1080,108 @@ function triangle(a, b, c, base) {
   ].filter((w) => w.size[1] > 0.001 && w.size[2] > 0.001);
 }
 
+// Generator bentuk: semuanya menghasilkan rings untuk loftMesh
+function shapeRings(a) {
+  const kind = String(a.kind || "");
+  const sides = Math.round(Math.min(32, Math.max(3, Number(a.sides) || 12)));
+  const o = Array.isArray(a.position) && a.position.length === 3 ? a.position.map(Number) : [0, 0, 0];
+  const pts = (list, len, min, label) => {
+    if (!Array.isArray(list) || list.length < min || list.some((p) => !Array.isArray(p) || p.length !== len || !p.every(Number.isFinite)))
+      throw new Error(label);
+    return list;
+  };
+  const circle = (c, u, v, r) => Array.from({ length: sides }, (_, i) => {
+    const t = (i / sides) * Math.PI * 2;
+    return vadd(c, vadd(vmul(u, Math.cos(t) * r), vmul(v, Math.sin(t) * r)));
+  });
+
+  if (kind === "revolve") { // vas, roda, rudal: profile = [[radius, y], ...]
+    const prof = pts(a.profile, 2, 2, "profile: minimal 2 titik [radius, y].");
+    return prof.map(([r, y]) => circle(vadd(o, [0, y, 0]), [1, 0, 0], [0, 0, 1], Math.max(0.001, r)));
+  }
+  if (kind === "tube") { // pipa, tanduk, ekor: path = [[x,y,z], ...]
+    const path = pts(a.path, 3, 2, "path: minimal 2 titik [x,y,z].");
+    const r0 = Math.max(0.05, Number(a.radius) || 1);
+    const r1 = Math.max(0.001, Number(a.endRadius ?? r0));
+    let u = null;
+    return path.map((p, i) => {
+      const t = unit(vsub(path[Math.min(path.length - 1, i + 1)], path[Math.max(0, i - 1)]));
+      // parallel transport supaya pipa tidak terpuntir
+      let w = u ? vsub(u, vmul(t, dot(u, t))) : cross(t, Math.abs(t[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]);
+      if (vlen(w) < 1e-6) w = cross(t, [0, 0, 1]);
+      u = unit(w);
+      return circle(vadd(o, p), u, cross(t, u), r0 + (r1 - r0) * (i / (path.length - 1)));
+    });
+  }
+  if (kind === "extrude") { // logo, sayap, pelat: polygon = [[x,z], ...]
+    const poly = pts(a.polygon, 2, 3, "polygon: minimal 3 titik [x,z].");
+    const height = Math.max(0.05, Number(a.height) || 4);
+    const taper = Math.max(0.001, Number(a.taper ?? 1));
+    const twist = (Number(a.twist) || 0) * Math.PI / 180;
+    const steps = twist ? Math.min(16, Math.max(2, Math.ceil(Math.abs(twist) / 0.26))) : 1;
+    const cx = poly.reduce((x, p) => x + p[0], 0) / poly.length;
+    const cz = poly.reduce((x, p) => x + p[1], 0) / poly.length;
+    return Array.from({ length: steps + 1 }, (_, i) => {
+      const t = i / steps, k = 1 + (taper - 1) * t, c = Math.cos(twist * t), sn = Math.sin(twist * t);
+      return poly.map(([x, z]) => {
+        const dx = (x - cx) * k, dz = (z - cz) * k;
+        return vadd(o, [cx + dx * c - dz * sn, height * t, cz + dx * sn + dz * c]);
+      });
+    });
+  }
+  const R = Math.max(0.05, Number(a.radius) || 2);
+  if (kind === "sphere" || kind === "rock") {
+    const stacks = Math.max(4, Math.round(sides / 2));
+    const noise = kind === "rock" ? Math.min(0.6, Math.max(0, Number(a.noise ?? 0.25))) : 0;
+    const seed = Number(a.seed) || 1;
+    return Array.from({ length: stacks + 1 }, (_, i) => {
+      const t = Math.PI * (i / stacks);
+      return circle([0, -Math.cos(t), 0], [1, 0, 0], [0, 0, 1], Math.max(0.001, Math.sin(t))).map((d) => {
+        const k = 1 + noise * Math.sin(d[0] * 3.1 + seed) * Math.sin(d[1] * 4.3 + seed * 2) * Math.sin(d[2] * 3.7 + seed * 3) * 2;
+        return vadd(o, vmul(d, R * k));
+      });
+    });
+  }
+  if (kind === "torus") {
+    const r = Math.max(0.05, Number(a.tubeRadius) || R / 4);
+    return Array.from({ length: sides }, (_, i) => {
+      const t = (i / sides) * Math.PI * 2, d = [Math.cos(t), 0, Math.sin(t)];
+      return circle(vadd(o, vmul(d, R)), d, [0, 1, 0], r);
+    });
+  }
+  if (kind === "roundedbox") {
+    const w = Math.max(0.1, Number(a.width) || 4), h = Math.max(0.1, Number(a.height) || 2), d = Math.max(0.1, Number(a.depth) || 4);
+    const b = Math.min(w / 2, h / 2, d / 2, Math.max(0.01, Number(a.bevel ?? 0.4))) * 0.999;
+    const ring = (y, inset) => [[1, 1, 0], [-1, 1, 1], [-1, -1, 2], [1, -1, 3]].flatMap(([sx, sz, q]) =>
+      Array.from({ length: 5 }, (_, i) => {
+        const t = (q + i / 4) * Math.PI / 2;
+        return vadd(o, [sx * (w / 2 - b) + Math.cos(t) * (b - inset), y, sz * (d / 2 - b) + Math.sin(t) * (b - inset)]);
+      }));
+    const curve = [0, 1, 2, 3].map((i) => (i / 3) * Math.PI / 2);
+    return [
+      ...curve.map((t) => ring(-h / 2 + b * (1 - Math.cos(t)), b * (1 - Math.sin(t)))),
+      ...curve.reverse().map((t) => ring(h / 2 - b * (1 - Math.cos(t)), b * (1 - Math.sin(t))))
+    ];
+  }
+  throw new Error("kind harus revolve, tube, extrude, sphere, rock, torus, atau roundedbox.");
+}
+
+// Dua segitiga siku-siku yang membentuk persegi panjang = 1 Block (hemat part)
+function asRect(t1, t2, base) {
+  const same = (p, q) => vlen(vsub(p, q)) < 1e-3;
+  const only1 = t1.filter((p) => !t2.some((q) => same(p, q)));
+  const only2 = t2.filter((p) => !t1.some((q) => same(p, q)));
+  if (only1.length !== 1 || only2.length !== 1) return null;
+  const corner = only1[0];
+  const [b, c] = t1.filter((p) => p !== corner);
+  const e1 = vsub(b, corner), e2 = vsub(c, corner);
+  const l1 = vlen(e1), l2 = vlen(e2);
+  if (l1 < 1e-3 || l2 < 1e-3 || Math.abs(dot(e1, e2)) / (l1 * l2) > 1e-3) return null;
+  if (!same(only2[0], vadd(b, e2))) return null;
+  const up = unit(e1), back = unit(e2);
+  return { ...base, shape: "Block", pos: vmul(vadd(b, c), 0.5), size: [0.05, l1, l2], rot: angles(cross(up, back), up, back) };
+}
+
 function convert(scene) {
   let total = 0;
   const parts = [];
@@ -939,7 +1195,14 @@ function convert(scene) {
       return vadd(p.pos, m.map((row) => dot(row, s)));
     };
     const base = { name: p.name, cls: "Part", shape: "Wedge", color: p.color, material: p.material, tr: p.tr, anchored: p.anchored, canCollide: p.canCollide, group: p.group || p.name };
-    for (let i = 0; i + 8 < v.length; i += 9) parts.push(...triangle(point(i), point(i + 3), point(i + 6), base));
+    for (let i = 0; i + 8 < v.length; i += 9) {
+      const t1 = [point(i), point(i + 3), point(i + 6)];
+      if (i + 17 < v.length) {
+        const rect = asRect(t1, [point(i + 9), point(i + 12), point(i + 15)], base);
+        if (rect) { parts.push(rect); i += 9; continue; }
+      }
+      parts.push(...triangle(...t1, base));
+    }
   }
   return { ...scene, parts };
 }
@@ -999,9 +1262,10 @@ async function editMesh(a, sess) {
     }
     case "rotateY": {
       const r = num(a.deg, 0) * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+      const [sx, , sz] = target.size;
       for (let i = 0; i < v.length; i += 3) {
-        const x = v[i], z = v[i + 2];
-        v[i] = x * c + z * s; v[i + 2] = -x * s + z * c;
+        const x = v[i] * sx, z = v[i + 2] * sz;
+        v[i] = (x * c + z * s) / sx; v[i + 2] = (-x * s + z * c) / sz;
       }
       break;
     }
@@ -1029,7 +1293,7 @@ async function editMesh(a, sess) {
     }
     case "translate": {
       const t = vec(a.offset, [0, 0, 0]);
-      for (let i = 0; i < v.length; i += 3) { v[i] += t[0]; v[i + 1] += t[1]; v[i + 2] += t[2]; }
+      target.pos = vadd(target.pos, t); // offset dalam stud
       break;
     }
     default: throw new Error(`op tidak dikenal: ${op}. Pilihan: scale, rotateY, flattenY, subdivide, translate.`);
@@ -1106,6 +1370,8 @@ function toolList() {
   const xz = { x: { type: "number" }, z: { type: "number" } };
   return [
     { name: "studio_create_mesh", description: "Buat mesh halus (bodi mobil, pesawat, kapal, batu, atap lengkung) dari penampang. rings = 2+ penampang berurutan sepanjang benda; tiap ring = titik [x,y,z] koordinat dunia, jumlah dan urutan titiknya sama, mengelilingi bentuk. detail 1-6 menghaluskan antar-ring (Catmull-Rom). closedLoop=true untuk bentuk cincin. Total semua mesh di scene maks 1500 segitiga.", inputSchema: ns({ name: { type: "string" }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" }, smooth: { type: "boolean" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }, ["name", "rings"]) },
+    { name: "studio_create_shape", description: "Buat mesh tanpa hitung ring. kind=revolve (profile [[radius,y]]), tube (path [[x,y,z]], radius, endRadius), extrude (polygon [[x,z]] cembung, height, taper, twist). sides 3-32. position = titik asal. Maks 1500 segitiga total.", inputSchema: ns({ name: { type: "string" }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox"] }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" } }, ["name", "kind"]) },
+    { name: "studio_upload_meshpart", description: "Buat MeshPart ASLI (permukaan halus) dan upload ke akun Roblox user. Model multi-bagian: parts=[{name, kind|rings, color, material, position, repeat (putar keliling sumbu Y), mirrorX}]. kind: revolve/tube/extrude/sphere/rock/torus/roundedbox. creatorId cukup sekali. API key perlu izin asset read+write. Hasil: assetId dan kode command bar. Maks 20000 segitiga.", inputSchema: ns({ name: { type: "string" }, creatorId: { type: "string" }, isGroup: { type: "boolean" }, operationId: { type: "string" }, parts: { type: "array", items: { type: "object" } }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox"] }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, creaseAngle: { type: "number" }, color: { type: "string" }, material: { type: "string" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }) },
     { name: "studio_mesh_edit", description: "Edit mesh tanpa regenerasi: scale (sx,sy,sz), rotateY (deg), flattenY (k), subdivide (factor 1-3), translate (offset x,y,z).", inputSchema: ns({ name: { type: "string" }, op: { type: "string", enum: ["scale", "rotateY", "flattenY", "subdivide", "translate"] }, sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" }, deg: { type: "number" }, k: { type: "number" }, factor: { type: "number" }, offset: { type: "string" } }, ["name", "op"]) },
     { name: "studio_mesh_info", description: "Statistik mesh: jumlah segitiga, bbox, material.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
     { name: "studio_get_skill", description: "BACA DULU sebelum membangun. Tanpa name = daftar skill. Baca juga skill quality; untuk script: leaderboard, obby_script, sprint_ui, monster.", inputSchema: ns({ name: { type: "string" } }) },
@@ -1542,6 +1808,8 @@ async function executeTool(name, a, sess) {
 
   switch (name) {
     case "studio_create_mesh": return await createMesh(a, sess);
+    case "studio_create_shape": return await createMesh({ ...a, detail: a.detail ?? 1, rings: shapeRings(a), closedLoop: a.kind === "torus" }, sess);
+    case "studio_upload_meshpart": return await uploadMeshPart(a, sess);
     case "studio_mesh_edit": return await editMesh(a, sess);
     case "studio_mesh_info": return await meshInfo(a, sess);
     case "studio_get_skill": {
