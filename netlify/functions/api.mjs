@@ -1610,4 +1610,104 @@ export default async (req) => {
     if (route === "/saved/get" && req.method === "GET") {
       const s = await session(req);
       const id = String(url.searchParams.get("id") || "").trim();
-      if (!id) thr
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      const r = await getSaved(s, id);
+      return json({ ok: true, id, meta: r.meta, scene: r.scene });
+    }
+    if (route === "/saved/save" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 5.5 * 1024 * 1024);
+      const name = String(b.name || "").trim();
+      if (!name) throw httpErr(400, "name wajib diisi.");
+      let scene;
+      if (typeof b.scene === "string" && b.scene.trim()) { try { scene = JSON.parse(b.scene); } catch { throw httpErr(400, "scene bukan JSON valid."); } }
+      else if (b.scene && typeof b.scene === "object") scene = b.scene;
+      else throw httpErr(400, "scene wajib diisi.");
+      const meta = await saveVersion(s, name, scene);
+      return json({ ok: true, ...meta });
+    }
+    if (route === "/saved/delete" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4096);
+      const id = String(b.id || "").trim();
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      await deleteSaved(s, id);
+      return json({ ok: true });
+    }
+    if (route === "/saved/publish" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 4096);
+      const id = String(b.id || "").trim();
+      const uid2 = String(b.universe_id || "").trim();
+      const pid = String(b.place_id || "").trim();
+      const vt = b.version_type === "Saved" ? "Saved" : "Published";
+      if (!id) throw httpErr(400, "id wajib diisi.");
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
+      await appSessionUser(String(b.session || ""));
+      const saved = await getSaved(s, id);
+      const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt);
+      return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
+    }
+
+    // ===== PUBLISH FILE ASLI (.rbxl apa adanya) =====
+    // Large files (up to 20 MiB) are streamed by MainActivity directly to Roblox
+    // using the stored Open Cloud key. This JSON/base64 fallback is intentionally
+    // limited by the serverless request-body ceiling and is not the large-file path.
+    if (route === "/publish/raw" && req.method === "POST") {
+      const s = await session(req);
+      const b = await body(req, 6 * 1024 * 1024);
+      const uid2 = String(b.universe_id || "").trim();
+      const pid = String(b.place_id || "").trim();
+      const vt = b.version_type === "Saved" ? "Saved" : "Published";
+      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
+      const allowed = process.env.ALLOWED_UNIVERSE_ID || "";
+      if (allowed && uid2 !== allowed) throw httpErr(403, "Universe ID ini tidak diizinkan.");
+      await appSessionUser(String(b.session || ""));
+      const bytes = Buffer.from(String(b.data_b64 || ""), "base64");
+      if (bytes.length < 64 || bytes.subarray(0, 8).toString("latin1") !== "<roblox!") throw httpErr(400, "File bukan .rbxl yang valid.");
+      const res = await uploadPlace(s, uid2, pid, bytes, "application/octet-stream", vt);
+      return json({ ...res, source: "raw_rbxl" });
+    }
+
+    if (route === "/mcp" && req.method === "POST") return await mcp(req, pathToken);
+    if (route === "/mcp") return json({ error: "Method not allowed" }, 405, { allow: "POST" });
+    if (route === "/bridge/info" && req.method === "GET") {
+      const s = await session(req); const b = await store().get(`bridge:${s.data.deviceId}`, { type: "json" });
+      return json({ deviceId: s.data.deviceId, pairToken: b?.pairToken || null, connected: !!b?.connected, lastSeen: b?.lastSeen || 0, tunnel: s.data.tunnel === true });
+    }
+    if (route === "/bridge/poll" && req.method === "GET") {
+      const pair = url.searchParams.get("pair") || ""; const deviceId = url.searchParams.get("device") || "";
+      const b = await store().get(`bridge:${deviceId}`, { type: "json" });
+      if (!b || !eq(pair, b.pairToken)) return json({ error: "Pair token salah." }, 401);
+      b.connected = true; b.lastSeen = Date.now(); await store().setJSON(`bridge:${deviceId}`, b);
+      const listed = await store().list({ prefix: `bridgeq:${deviceId}:` });
+      const keys = listed.blobs.map((x) => x.key).sort().slice(0, 15);
+      const commands = [];
+      for (const key of keys) {
+        const cmd = await store().get(key, { type: "json" });
+        await store().delete(key);
+        if (!cmd || cmd.status !== "sent") continue;
+        if (Date.now() - (cmd.createdAt || 0) > 120000) continue;
+        commands.push(cmd);
+      }
+      return json({ ok: true, commands });
+    }
+    if (route === "/bridge/result" && req.method === "POST") {
+      const b = await body(req, 1024 * 1024);
+      const state = await store().get(`bridge:${b.deviceId}`, { type: "json" });
+      if (!state || !eq(b.pairToken, state.pairToken)) return json({ error: "Pair token salah." }, 401);
+      if (b.commandId) {
+        await store().setJSON(`bridge-result:${b.commandId}`, { status: b.ok ? "success" : "error", result: String(b.result ?? "").slice(0, 900000), at: Date.now() });
+      }
+      state.connected = true; state.lastSeen = Date.now(); await store().setJSON(`bridge:${b.deviceId}`, state);
+      return json({ ok: true });
+    }
+    if (route === "/log/crash" && req.method === "POST") {
+      await rateLimit(req, "crash", 20, 3600 * 1000);
+      const b = await body(req, 8192);
+      await store().setJSON(`crash:${Date.now()}:${rand(4)}`, { trace: String(b.trace || "").slice(0, 4000), device: String(b.device || "").slice(0, 80), ts: Number(b.ts) || 0, at: Date.now() });
+      return json({ ok: true });
+    }
+    return json({ error: "Route tidak ditemukan." }, 404);
+  } catch (e) { return json({ error: e.message || String(e) }, e.status || 400); }
+};
