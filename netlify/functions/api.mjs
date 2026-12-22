@@ -1,5 +1,6 @@
 // ============================================================
-// RoStudio API v4.4.2
+// RoStudio API v5.0.0
+//  - BARU: mesh custom jadi WedgePart saat Publish / Export / Saved, halaman status
 //  - API Key Roblox per-user (encrypted di Netlify Blob)
 //  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
 //  - hasil tool bridge dikembalikan ke AI
@@ -11,7 +12,7 @@
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-const VERSION = "4.4.1";
+const VERSION = "5.0.0";
 const MAX_SCENE_XML_BYTES = 2.5 * 1024 * 1024; // Keep MCP XML response under serverless response limits; raw .rbxl files use native 20 MiB streaming.
 const PROTOCOL = "2025-03-26";
 const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
@@ -1050,10 +1051,67 @@ function scriptTarget(s) {
   return SVC_ANY.includes(p) ? [p, null] : ["ReplicatedStorage", null];
 }
 
+// ===== MESH -> WEDGEPART =====
+const MAX_TRI = 1500;
+const vsub = (a, b) => a.map((v, i) => v - b[i]);
+const vadd = (a, b) => a.map((v, i) => v + b[i]);
+const vmul = (a, k) => a.map((v) => v * k);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a) => vmul(a, 1 / (Math.hypot(...a) || 1));
+
+function meshMat([x, y, z]) {
+  const k = Math.PI / 180;
+  const a = Math.cos(x * k), b = Math.sin(x * k), c = Math.cos(y * k), d = Math.sin(y * k), e = Math.cos(z * k), f = Math.sin(z * k);
+  return [[c * e, -c * f, d], [a * f + b * e * d, a * e - b * f * d, -b * c], [b * f - a * e * d, b * e + a * f * d, a * c]];
+}
+// kolom matriks: right, up, back  ->  sudut XYZ (derajat)
+function angles(r, u, b) {
+  const k = 180 / Math.PI, m02 = Math.max(-1, Math.min(1, b[0]));
+  if (Math.abs(m02) > 0.99999) return [Math.atan2(u[2], u[1]) * k, Math.asin(m02) * k, 0];
+  return [Math.atan2(-b[1], b[2]) * k, Math.asin(m02) * k, Math.atan2(-u[0], r[0]) * k];
+}
+
+// Satu segitiga = dua WedgePart tipis
+function triangle(a, b, c, base) {
+  let ab = vsub(b, a), ac = vsub(c, a), bc = vsub(c, b);
+  const x = dot(ab, ab), y = dot(ac, ac), z = dot(bc, bc);
+  if (x > y && x > z) [a, c] = [c, a];
+  else if (y > z && y > x) [a, b] = [b, a];
+  ab = vsub(b, a); ac = vsub(c, a); bc = vsub(c, b);
+  const n = cross(ac, ab);
+  if (Math.hypot(...n) < 1e-4) return [];
+  const right = unit(n), up = unit(cross(bc, right)), back = unit(bc);
+  const h = Math.abs(dot(ab, up));
+  const wedge = (p, q, len, r, bk) => ({ ...base, pos: vmul(vadd(p, q), 0.5), size: [0.05, h, len], rot: angles(r, up, bk) });
+  return [
+    wedge(a, b, Math.abs(dot(ab, back)), right, back),
+    wedge(a, c, Math.abs(dot(ac, back)), vmul(right, -1), vmul(back, -1))
+  ].filter((w) => w.size[1] > 0.001 && w.size[2] > 0.001);
+}
+
+function convert(scene) {
+  let total = 0;
+  const parts = [];
+  for (const p of scene.parts || []) {
+    if (!p.mesh?.v) { parts.push(p); continue; }
+    const v = p.mesh.v, m = meshMat(p.rot || [0, 0, 0]);
+    total += v.length / 9;
+    if (total > MAX_TRI) throw new Error(`Mesh terlalu padat (maks ${MAX_TRI} segitiga). Kurangi Subdivide atau hapus sebagian mesh.`);
+    const point = (i) => {
+      const s = [v[i] * p.size[0], v[i + 1] * p.size[1], v[i + 2] * p.size[2]];
+      return vadd(p.pos, m.map((row) => dot(row, s)));
+    };
+    const base = { name: p.name, cls: "Part", shape: "Wedge", color: p.color, material: p.material, tr: p.tr, anchored: p.anchored, canCollide: p.canCollide, group: p.group || p.name };
+    for (let i = 0; i + 8 < v.length; i += 9) parts.push(...triangle(point(i), point(i + 3), point(i + 6), base));
+  }
+  return { ...scene, parts };
+}
+
 function sceneToRbxlx(scene) {
   let n = 0;
   const ref = () => `RBX${n++}`;
-  const parts = Array.isArray(scene.parts) ? scene.parts : [];
+  const parts = convert(scene).parts;
   const scripts = Array.isArray(scene.scripts) ? scene.scripts : [];
   const remotes = Array.isArray(scene.remotes) ? scene.remotes : [];
   const guis = Array.isArray(scene.guis) ? scene.guis : [];
@@ -1396,6 +1454,12 @@ async function mcp(req, pathToken = "") {
   return error(-32601, `Method tidak ditemukan: ${rpc.method}`);
 }
 
+const page = (h) => `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RoStudio Server</title>
+<style>:root{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 0,#1d2b55,#0b0d12 60%);color:#eef2f8;font:15px system-ui,sans-serif}
+main{width:min(560px,90%);padding:28px 0}h1{margin:0;font-size:30px}.on{color:#3ddc84}.g{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:18px 0}
+.c{background:#141821cc;border:1px solid #283045;border-radius:16px;padding:14px}.c b{display:block;font-size:24px}.t{display:flex;flex-wrap:wrap;gap:6px}.t span{background:#1b2130;border-radius:20px;padding:4px 10px;font-size:11px}</style></head>
+<body><main><h1>RoStudio <span class="on">&#9679; online</span></h1><div class="g"><div class="c"><b>${h.tools.length}</b>tool MCP</div><div class="c"><b>${MAX_TRI}</b>segitiga mesh maks</div></div><div class="t">${h.tools.map((t) => `<span>${t}</span>`).join("")}</div></main></body></html>`;
+
 // ============================================================
 // ROUTER
 // ============================================================
@@ -1409,6 +1473,8 @@ export default async (req) => {
   if (!route) route = "/health";
 
   try {
+    if (route === "/health" && req.method === "GET" && (req.headers.get("accept") || "").includes("text/html"))
+      return new Response(page({ tools: toolList().map((x) => x.name) }), { headers: { "content-type": "text/html; charset=utf-8" } });
     if (route === "/health" && req.method === "GET") return json({ status: "online", server: "RoStudio Netlify MCP", version: VERSION, tools: toolList().map((x) => x.name) });
 
     if (route === "/auth/register" && req.method === "POST") {
