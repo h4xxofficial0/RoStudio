@@ -1,19 +1,20 @@
 // ============================================================
-// RoStudio API v5.0.0
-//  - BARU: mesh custom jadi WedgePart saat Publish / Export / Saved, halaman status
+// RoStudio API v5.1.0
+//  - mesh custom jadi WedgePart saat Publish / Export / Saved, halaman status
 //  - API Key Roblox per-user (encrypted di Netlify Blob)
 //  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
 //  - hasil tool bridge dikembalikan ke AI
 //  - tool makro, review scene, skill registry
-//  - BARU: /publish/raw = upload file .rbxl asli apa adanya (jalur JSON kecil)
+//  - /publish/raw = upload file .rbxl asli apa adanya (jalur JSON kecil)
 //  - Android mengunggah file .rbxl hingga 20 MiB langsung secara streaming ke Roblox Open Cloud
-//  - BARU: export script/remote sesuai parent, GUI ikut ter-export
+//  - export script/remote sesuai parent, GUI ikut ter-export
+//  - MeshEngine v2: weld, cull, smooth normals, closedLoop, closeCap, mesh_edit, mesh_info
 // ============================================================
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-const VERSION = "5.0.0";
-const MAX_SCENE_XML_BYTES = 2.5 * 1024 * 1024; // Keep MCP XML response under serverless response limits; raw .rbxl files use native 20 MiB streaming.
+const VERSION = "5.1.0";
+const MAX_SCENE_XML_BYTES = 2.5 * 1024 * 1024;
 const PROTOCOL = "2025-03-26";
 const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
 const enc = (s) => encodeURIComponent(String(s));
@@ -171,7 +172,7 @@ const SKILLS = {
     body: [
       "OBBY",
       "- Start 12x1x12, platform 4-8 stud, lompat maksimal 8 stud datar / 3 stud naik.",
-      "- Kill brick Bright red + atribut KillBrick=true + Script.",
+      "- Kill brick Bright red + nama diawali Kill_ + skill obby_script.",
       "- Checkpoint SpawnLocation tiap 8-10 platform.",
       "- Finish Bright green + Script debounce."
     ].join("\n")
@@ -536,6 +537,7 @@ Ganti SoundId dengan ID audio milik/diizinkan untuk game. Jangan memakai aset ya
 });
 SKILLS.workflow.body += "\n10. Untuk hasil pro baca skill: pro, pro_designer, pro_script, modern_ui sesuai kebutuhan.";
 
+// ============================================================
 // TOOL MAKRO
 // ============================================================
 const f2 = (n) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : 0);
@@ -651,6 +653,26 @@ function buildRoad(a) {
   return parts;
 }
 
+function buildRoom(a) {
+  const x = num(a.x), z = num(a.z), w = clampN(a.width, 12, 100, 24), d = clampN(a.depth, 12, 100, 24), n = String(a.name || "Room");
+  const p = (s, size, pos, col) => mk(`${n}_${s}`, "Block", size, pos, col);
+  return [p("Floor", [w, 1, d], [x, 0.5, z], "Reddish brown"), p("Back", [w, 12, 1], [x, 7, z - d / 2], "Brick yellow"),
+    p("Left", [1, 12, d], [x - w / 2, 7, z], "Brick yellow"), p("Right", [1, 12, d], [x + w / 2, 7, z], "Brick yellow"),
+    p("TableTop", [6, 0.5, 4], [x, 4, z], "Dark orange"), p("TableLeg", [1, 2.75, 1], [x, 2.4, z], "Dark orange"),
+    p("Bed", [6, 2, 9], [x - w / 2 + 4, 2, z - d / 2 + 6], "Bright red"), p("Shelf", [6, 8, 1.5], [x + w / 4, 5, z - d / 2 + 1.5], "Reddish brown")];
+}
+function buildObby(a) {
+  const x = num(a.x), z = num(a.z), count = Math.round(clampN(a.count, 3, 60, 15)), cols = ["Bright blue", "Bright green", "Bright yellow"];
+  const parts = [mk("Obby_Start", "Block", [12, 1, 12], [x, 3, z], "Medium stone grey")];
+  for (let i = 1; i <= count; i++) {
+    const pos = [x + Math.sin(i * 0.9) * 6, 3 + i * 0.8, z - i * 10];
+    parts.push(mk(`Obby_Step${i}`, "Block", [6, 1, 6], pos, cols[i % 3]));
+    if (i % 4 === 0) parts.push(mk(`Kill_${i}`, "Block", [6, 0.4, 1], [pos[0], pos[1] + 0.7, pos[2]], "Bright red"));
+  }
+  return parts;
+}
+const MACROS = { studio_build_room: buildRoom, studio_build_obby: buildObby, studio_build_house: buildHouse, studio_build_tree: buildTree, studio_build_stairs: buildStairs, studio_build_fence: buildFence, studio_build_road: buildRoad };
+
 // ============================================================
 // REVIEW SCENE
 // ============================================================
@@ -713,59 +735,241 @@ function reviewScene(scene) {
 }
 
 // ============================================================
+// MESH ENGINE v2
+// ============================================================
+const MAX_TRI = 1500;
+const vsub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vadd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const vmul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vlen = (a) => Math.hypot(a[0], a[1], a[2]);
+const unit = (a) => { const L = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / L, a[1] / L, a[2] / L]; };
+const lerp3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const weldKey = (p, q = 1e4) => `${Math.round(p[0] * q)}|${Math.round(p[1] * q)}|${Math.round(p[2] * q)}`;
 
-// ===== MESH LOFT: penampang -> mesh halus =====
-const MESH_TOOL = {
-  name: "studio_create_mesh",
-  description: "Buat mesh halus (bodi mobil, pesawat, kapal, batu, atap lengkung) dari penampang. rings = 2+ penampang berurutan sepanjang benda; tiap ring = titik [x,y,z] koordinat dunia, jumlah dan urutan titiknya sama, mengelilingi bentuk. detail 1-4 menghaluskan antar-ring. Total semua mesh di scene maks 1500 segitiga agar bisa publish.",
-  inputSchema: { type: "object", properties: {
-    name: { type: "string" },
-    rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } },
-    detail: { type: "number" }, color: { type: "string" }, material: { type: "string" },
-    transparency: { type: "number" }, smooth: { type: "boolean" }
-  }, required: ["name", "rings"] }
-};
+function weldMesh(tris, quant = 1e4) {
+  const vmap = new Map(), verts = [], remap = [];
+  for (const tri of tris) {
+    const out = [];
+    for (const p of tri) {
+      const k = weldKey(p, quant);
+      let idx = vmap.get(k);
+      if (idx === undefined) { idx = verts.length; verts.push(p.slice()); vmap.set(k, idx); }
+      out.push(idx);
+    }
+    remap.push(out);
+  }
+  return { verts, faces: remap };
+}
+
+function cullDegenerate(tris, areaEps = 1e-7) {
+  const out = [];
+  for (const [a, b, c] of tris) {
+    const n = cross(vsub(b, a), vsub(c, a));
+    if (dot(n, n) * 0.5 > areaEps) out.push([a, b, c]);
+  }
+  return out;
+}
+
+function computeNormals(welded) {
+  const { verts, faces } = welded;
+  const normals = verts.map(() => [0, 0, 0]);
+  for (const [i, j, k] of faces) {
+    const n = cross(vsub(verts[j], verts[i]), vsub(verts[k], verts[i]));
+    normals[i] = vadd(normals[i], n);
+    normals[j] = vadd(normals[j], n);
+    normals[k] = vadd(normals[k], n);
+  }
+  return normals.map(unit);
+}
+
+function loftTris(rings, detail = 2, closeCap = true, closedLoop = false) {
+  const n = rings[0].length;
+  const segs = closedLoop ? rings.length : rings.length - 1;
+  const S = [];
+  for (let s = 0; s < segs; s++) {
+    const p0 = rings[closedLoop ? (s - 1 + rings.length) % rings.length : Math.max(0, s - 1)];
+    const p1 = rings[s];
+    const p2 = rings[(s + 1) % rings.length];
+    const p3 = rings[closedLoop ? (s + 2) % rings.length : Math.min(rings.length - 1, s + 2)];
+    for (let k = 0; k < detail; k++) {
+      const t = k / detail;
+      S.push(p1.map((pt, i) => pt.map((v, j) => {
+        const a = p0[i][j], b = p1[i][j], c = p2[i][j], d = p3[i][j];
+        return 0.5 * (2 * b + (c - a) * t +
+          (2 * a - 5 * b + 4 * c - d) * t * t +
+          (3 * b - a - 3 * c + d) * t * t * t);
+      })));
+    }
+  }
+  if (!closedLoop) S.push(rings[rings.length - 1]);
+
+  const tris = [];
+  for (let s = 0; s < S.length - 1; s++) {
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const A = S[s], B = S[s + 1];
+      const d1 = vlen(vsub(A[i], B[j]));
+      const d2 = vlen(vsub(A[j], B[i]));
+      if (d1 <= d2) tris.push([A[i], A[j], B[j]], [A[i], B[j], B[i]]);
+      else tris.push([A[i], A[j], B[i]], [A[j], B[j], B[i]]);
+    }
+  }
+  if (closeCap && !closedLoop) {
+    for (const [ring, flip] of [[S[0], true], [S[S.length - 1], false]]) {
+      const centroid = [0, 1, 2].map((k) => ring.reduce((x, p) => x + p[k], 0) / n);
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        tris.push(flip ? [centroid, ring[j], ring[i]] : [centroid, ring[i], ring[j]]);
+      }
+    }
+  }
+  return tris;
+}
+
+function orientOutward(tris) {
+  let vol = 0;
+  for (const [a, b, c] of tris) {
+    vol += a[0] * (b[1] * c[2] - b[2] * c[1])
+         - a[1] * (b[0] * c[2] - b[2] * c[0])
+         + a[2] * (b[0] * c[1] - b[1] * c[0]);
+  }
+  return vol < 0 ? tris.map(([a, b, c]) => [a, c, b]) : tris;
+}
+
+function computeBBox(tris) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const tri of tris) for (const p of tri) for (let k = 0; k < 3; k++) {
+    if (p[k] < lo[k]) lo[k] = p[k];
+    if (p[k] > hi[k]) hi[k] = p[k];
+  }
+  const center = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+  const size = [0, 1, 2].map((k) => Math.max(0.05, hi[k] - lo[k]));
+  return { lo, hi, center, size };
+}
 
 function loftMesh(a) {
   const R = a.rings;
   const n = R?.[0]?.length;
-  if (!Array.isArray(R) || R.length < 2 || n < 3 || R.some((r) => r.length !== n || r.some((p) => p.length !== 3 || !p.every(Number.isFinite))))
+  if (!Array.isArray(R) || R.length < 2 || n < 3 ||
+      R.some((r) => r.length !== n || r.some((p) => p.length !== 3 || !p.every(Number.isFinite))))
     throw new Error("rings: minimal 2 ring, tiap ring punya jumlah titik [x,y,z] yang sama (min 3).");
-  const d = Math.round(Math.min(4, Math.max(1, Number(a.detail) || 2)));
-  // Catmull-Rom antar ring supaya lengkungnya mulus
-  const S = [];
-  for (let s = 0; s < R.length - 1; s++) {
-    const [p0, p1, p2, p3] = [R[Math.max(0, s - 1)], R[s], R[s + 1], R[Math.min(R.length - 1, s + 2)]];
-    for (let k = 0; k < d; k++) {
-      const t = k / d;
-      S.push(p1.map((q, i) => q.map((v, j) => 0.5 * (2 * v + (p2[i][j] - p0[i][j]) * t +
-        (2 * p0[i][j] - 5 * v + 4 * p2[i][j] - p3[i][j]) * t * t + (3 * v - p0[i][j] - 3 * p2[i][j] + p3[i][j]) * t * t * t))));
-    }
-  }
-  S.push(R[R.length - 1]);
-  let T = [];
-  for (let s = 0; s < S.length - 1; s++) for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n, A = S[s], B = S[s + 1];
-    T.push([A[i], A[j], B[j]], [A[i], B[j], B[i]]);
-  }
-  [[S[0], true], [S[S.length - 1], false]].forEach(([r, front]) => {
-    const m = [0, 1, 2].map((k) => r.reduce((x, p) => x + p[k], 0) / n);
-    for (let i = 0; i < n; i++) { const j = (i + 1) % n; T.push(front ? [m, r[j], r[i]] : [m, r[i], r[j]]); }
-  });
-  const volume = T.reduce((x, [p, q, r]) => x + p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]), 0);
-  if (volume < 0) T = T.map(([p, q, r]) => [p, r, q]);
-  const pts = T.flat();
-  const lo = [0, 1, 2].map((k) => Math.min(...pts.map((p) => p[k])));
-  const hi = [0, 1, 2].map((k) => Math.max(...pts.map((p) => p[k])));
-  const size = hi.map((v, k) => Math.max(0.05, v - lo[k]));
-  const pos = hi.map((v, k) => (v + lo[k]) / 2);
-  const v = pts.flatMap((p) => p.map((x, k) => Math.round(((x - pos[k]) / size[k]) * 10000) / 10000));
-  return {
-    name: String(a.name || "Mesh"), cls: "Part", shape: "Block", size, pos, rot: [0, 0, 0],
-    color: String(a.color || "Bright red"), material: String(a.material || "Metal"),
-    tr: Math.min(1, Math.max(0, Number(a.transparency) || 0)), anchored: true, canCollide: true,
-    mesh: { v, smooth: a.smooth !== false }
+
+  const detail = Math.round(Math.min(6, Math.max(1, Number(a.detail) || 2)));
+  const closeCap = a.closeCap !== false;
+  const closedLoop = a.closedLoop === true;
+
+  let tris = loftTris(R, detail, closeCap, closedLoop);
+  tris = cullDegenerate(tris);
+  tris = orientOutward(tris);
+
+  const { center, size } = computeBBox(tris);
+  const normPts = tris.map((tri) => tri.map((p) => [
+    (p[0] - center[0]) / size[0],
+    (p[1] - center[1]) / size[1],
+    (p[2] - center[2]) / size[2]
+  ]));
+
+  const welded = weldMesh(normPts, 1e4);
+  const smooth = a.smooth !== false;
+  const flat = normPts.flatMap((tri) => tri.flatMap((p) => p.map((x) => Math.round(x * 10000) / 10000)));
+
+  const meta = {
+    verts: welded.verts.length,
+    tris: normPts.length,
+    detail,
+    closedLoop,
+    closeCap,
+    smooth,
+    bbox: { center, size },
+    area: tris.reduce((sum, [p, q, r]) =>
+      sum + 0.5 * vlen(cross(vsub(q, p), vsub(r, p))), 0)
   };
+
+  return {
+    name: String(a.name || "Mesh"),
+    cls: "Part", shape: "Block",
+    size, pos: center, rot: [0, 0, 0],
+    color: String(a.color || "Bright red"),
+    material: String(a.material || "Metal"),
+    tr: Math.min(1, Math.max(0, Number(a.transparency) || 0)),
+    anchored: true, canCollide: true,
+    mesh: { v: flat, smooth, meta }
+  };
+}
+
+function meshMat([x, y, z]) {
+  const k = Math.PI / 180;
+  const a = Math.cos(x * k), b = Math.sin(x * k), c = Math.cos(y * k), d = Math.sin(y * k), e = Math.cos(z * k), f = Math.sin(z * k);
+  return [[c * e, -c * f, d], [a * f + b * e * d, a * e - b * f * d, -b * c], [b * f - a * e * d, b * e + a * f * d, a * c]];
+}
+function angles(r, u, b) {
+  const k = 180 / Math.PI, m02 = Math.max(-1, Math.min(1, b[0]));
+  if (Math.abs(m02) > 0.99999) return [Math.atan2(u[2], u[1]) * k, Math.asin(m02) * k, 0];
+  return [Math.atan2(-b[1], b[2]) * k, Math.asin(m02) * k, Math.atan2(-u[0], r[0]) * k];
+}
+function triangle(a, b, c, base) {
+  let ab = vsub(b, a), ac = vsub(c, a), bc = vsub(c, b);
+  const x = dot(ab, ab), y = dot(ac, ac), z = dot(bc, bc);
+  if (x > y && x > z) [a, c] = [c, a];
+  else if (y > z && y > x) [a, b] = [b, a];
+  ab = vsub(b, a); ac = vsub(c, a); bc = vsub(c, b);
+  const n = cross(ac, ab);
+  if (vlen(n) < 1e-4) return [];
+  const right = unit(n), up = unit(cross(bc, right)), back = unit(bc);
+  const h = Math.abs(dot(ab, up));
+  const wedge = (p, q, len, r, bk) => ({ ...base, pos: vmul(vadd(p, q), 0.5), size: [0.05, h, len], rot: angles(r, up, bk) });
+  return [
+    wedge(a, b, Math.abs(dot(ab, back)), right, back),
+    wedge(a, c, Math.abs(dot(ac, back)), vmul(right, -1), vmul(back, -1))
+  ].filter((w) => w.size[1] > 0.001 && w.size[2] > 0.001);
+}
+
+function convert(scene) {
+  let total = 0;
+  const parts = [];
+  for (const p of scene.parts || []) {
+    if (!p.mesh?.v) { parts.push(p); continue; }
+    const v = p.mesh.v, m = meshMat(p.rot || [0, 0, 0]);
+    total += v.length / 9;
+    if (total > MAX_TRI) throw new Error(`Mesh terlalu padat (maks ${MAX_TRI} segitiga). Kurangi detail atau hapus sebagian mesh.`);
+    const point = (i) => {
+      const s = [v[i] * p.size[0], v[i + 1] * p.size[1], v[i + 2] * p.size[2]];
+      return vadd(p.pos, m.map((row) => dot(row, s)));
+    };
+    const base = { name: p.name, cls: "Part", shape: "Wedge", color: p.color, material: p.material, tr: p.tr, anchored: p.anchored, canCollide: p.canCollide, group: p.group || p.name };
+    for (let i = 0; i + 8 < v.length; i += 9) parts.push(...triangle(point(i), point(i + 3), point(i + 6), base));
+  }
+  return { ...scene, parts };
+}
+
+async function bridgeGuard(sess) {
+  const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
+  if (!b?.pairToken || Date.now() - (b.lastSeen || 0) > 45000)
+    throw new Error("Studio Bridge offline. Buka aplikasi RoStudio dan tekan Turn On.");
+  return b;
+}
+async function enqueue(sess, action, args) {
+  const id = `${String(Date.now()).padStart(13, "0")}-${rand(4)}`;
+  await store().setJSON(`bridgeq:${sess.data.deviceId}:${id}`, { id, action, args, createdAt: Date.now(), status: "sent" });
+  return { queued: true, commandId: id };
+}
+async function waitResult(id, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const r = await store().get(`bridge-result:${id}`, { type: "json" });
+    if (r) { try { await store().delete(`bridge-result:${id}`); } catch { /* abaikan */ } return r; }
+    await sleep(350);
+  }
+  return null;
+}
+async function enqueueWait(sess, action, args, ms = 4500) {
+  const q = await enqueue(sess, action, args);
+  const r = await waitResult(q.commandId, ms);
+  if (!r) return { status: "pending", commandId: q.commandId, note: `Belum ada balasan dalam ${ms} ms.` };
+  if (r.status === "error") throw new Error(`App menolak: ${r.result}`);
+  return { status: "success", commandId: q.commandId, result: r.result };
 }
 
 async function createMesh(a, sess) {
@@ -777,7 +981,87 @@ async function createMesh(a, sess) {
   if (total > MAX_TRI) throw new Error(`Total ${total} segitiga, maks ${MAX_TRI}. Turunkan detail atau jumlah ring.`);
   part.id = `mesh-${Date.now().toString(36)}-${rand(3)}`;
   const r = await enqueueWait(sess, "load_saved_scene", { scene: { ...scene, parts: [...parts, part] } }, W);
-  return { ...r, name: part.name, segitiga: part.mesh.v.length / 9 };
+  return { ...r, name: part.name, segitiga: part.mesh.v.length / 9, verts: part.mesh.meta.verts, area: Math.round(part.mesh.meta.area * 100) / 100 };
+}
+
+async function editMesh(a, sess) {
+  await bridgeGuard(sess);
+  const scene = await fetchScene(sess);
+  const target = (scene.parts || []).find((p) => p.name === a.name);
+  if (!target || !target.mesh) throw new Error(`Mesh tidak ditemukan: ${a.name}`);
+  const op = String(a.op || "");
+  let v = target.mesh.v.slice();
+  switch (op) {
+    case "scale": {
+      const s = [num(a.sx, 1), num(a.sy, 1), num(a.sz, 1)];
+      for (let i = 0; i < v.length; i++) v[i] *= s[i % 3];
+      break;
+    }
+    case "rotateY": {
+      const r = num(a.deg, 0) * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+      for (let i = 0; i < v.length; i += 3) {
+        const x = v[i], z = v[i + 2];
+        v[i] = x * c + z * s; v[i + 2] = -x * s + z * c;
+      }
+      break;
+    }
+    case "flattenY": {
+      const k = num(a.k, 0.5);
+      for (let i = 1; i < v.length; i += 3) v[i] *= k;
+      break;
+    }
+    case "subdivide": {
+      const factor = Math.round(Math.min(3, Math.max(1, num(a.factor, 2))));
+      if (factor > 1) {
+        let out = v;
+        for (let f = 0; f < factor - 1; f++) {
+          const nv = [];
+          for (let i = 0; i + 8 < out.length; i += 9) {
+            const A = [out[i], out[i + 1], out[i + 2]], B = [out[i + 3], out[i + 4], out[i + 5]], C = [out[i + 6], out[i + 7], out[i + 8]];
+            const ab = lerp3(A, B, 0.5), bc = lerp3(B, C, 0.5), ca = lerp3(C, A, 0.5);
+            nv.push(...A, ...ab, ...ca, ...ab, ...B, ...bc, ...ca, ...bc, ...C, ...ab, ...bc, ...ca);
+          }
+          out = nv;
+        }
+        v = out;
+      }
+      break;
+    }
+    case "translate": {
+      const t = vec(a.offset, [0, 0, 0]);
+      for (let i = 0; i < v.length; i += 3) { v[i] += t[0]; v[i + 1] += t[1]; v[i + 2] += t[2]; }
+      break;
+    }
+    default: throw new Error(`op tidak dikenal: ${op}. Pilihan: scale, rotateY, flattenY, subdivide, translate.`);
+  }
+  const triCount = v.length / 9;
+  const rest = (scene.parts || []).filter((p) => p.name !== a.name);
+  const newPart = { ...target, mesh: { ...target.mesh, v } };
+  const total = [...rest, newPart].reduce((x, p) => x + (p.mesh?.v?.length || 0) / 9, 0);
+  if (total > MAX_TRI) throw new Error(`Total ${total} segitiga melebihi ${MAX_TRI}.`);
+  await enqueueWait(sess, "load_saved_scene", { scene: { ...scene, parts: [...rest, newPart] } }, W);
+  return { ok: true, name: a.name, op, tris: triCount, totalTris: total };
+}
+
+async function meshInfo(a, sess) {
+  await bridgeGuard(sess);
+  const scene = await fetchScene(sess);
+  const target = (scene.parts || []).find((p) => p.name === a.name);
+  if (!target) throw new Error(`Part tidak ditemukan: ${a.name}`);
+  if (!target.mesh) return { name: a.name, hasMesh: false, shape: target.shape || "Block" };
+  const v = target.mesh.v, triCount = v.length / 9;
+  let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < v.length; i += 3) for (let k = 0; k < 3; k++) {
+    if (v[i + k] < lo[k]) lo[k] = v[i + k];
+    if (v[i + k] > hi[k]) hi[k] = v[i + k];
+  }
+  return {
+    name: a.name, hasMesh: true, tris: triCount,
+    bbox: { min: lo, max: hi, size: [0, 1, 2].map((k) => hi[k] - lo[k]) },
+    worldSize: target.size, worldPos: target.pos,
+    smooth: target.mesh.smooth !== false,
+    material: target.material, color: target.color
+  };
 }
 
 // ============================================================
@@ -821,7 +1105,9 @@ function toolList() {
   const ns = (props, req) => ({ type: "object", properties: props, ...(req ? { required: req } : {}) });
   const xz = { x: { type: "number" }, z: { type: "number" } };
   return [
-    MESH_TOOL,
+    { name: "studio_create_mesh", description: "Buat mesh halus (bodi mobil, pesawat, kapal, batu, atap lengkung) dari penampang. rings = 2+ penampang berurutan sepanjang benda; tiap ring = titik [x,y,z] koordinat dunia, jumlah dan urutan titiknya sama, mengelilingi bentuk. detail 1-6 menghaluskan antar-ring (Catmull-Rom). closedLoop=true untuk bentuk cincin. Total semua mesh di scene maks 1500 segitiga.", inputSchema: ns({ name: { type: "string" }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" }, smooth: { type: "boolean" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }, ["name", "rings"]) },
+    { name: "studio_mesh_edit", description: "Edit mesh tanpa regenerasi: scale (sx,sy,sz), rotateY (deg), flattenY (k), subdivide (factor 1-3), translate (offset x,y,z).", inputSchema: ns({ name: { type: "string" }, op: { type: "string", enum: ["scale", "rotateY", "flattenY", "subdivide", "translate"] }, sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" }, deg: { type: "number" }, k: { type: "number" }, factor: { type: "number" }, offset: { type: "string" } }, ["name", "op"]) },
+    { name: "studio_mesh_info", description: "Statistik mesh: jumlah segitiga, bbox, material.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
     { name: "studio_get_skill", description: "BACA DULU sebelum membangun. Tanpa name = daftar skill. Baca juga skill quality; untuk script: leaderboard, obby_script, sprint_ui, monster.", inputSchema: ns({ name: { type: "string" } }) },
     { name: "studio_builder_prompt", description: "Panduan singkat.", inputSchema: ns({ template: { type: "string" } }) },
     { name: "get_universe", description: "Info universe Roblox.", inputSchema: ns({ universe_id: { type: "string" } }, ["universe_id"]) },
@@ -872,13 +1158,11 @@ function toolList() {
     { name: "studio_measure", description: "Jarak 2 part.", inputSchema: ns({ part1: { type: "string" }, part2: { type: "string" } }, ["part1", "part2"]) },
     { name: "studio_set_camera", description: "Atur kamera editor.", inputSchema: ns({ x: { type: "number" }, y: { type: "number" }, z: { type: "number" }, distance: { type: "number" }, theta: { type: "number" }, phi: { type: "number" } }) },
     { name: "studio_preview_scene", description: "Mode preview.", inputSchema: ns({}) },
-    // ===== SAVED VERSIONS =====
     { name: "studio_save_version", description: "Simpan scene aktif ke SAVED version dengan nama + tanggal. Bisa dipublish jadi Published lewat studio_publish_saved.", inputSchema: ns({ name: { type: "string", description: "Nama saved, mis. 'Rumah v1'" } }, ["name"]) },
     { name: "studio_list_saved", description: "Daftar Saved version (nama, tanggal, jumlah part/script).", inputSchema: ns({}) },
     { name: "studio_load_saved", description: "Muat Saved version ke editor (by id).", inputSchema: ns({ saved_id: { type: "string" } }, ["saved_id"]) },
     { name: "studio_delete_saved", description: "Hapus Saved version.", inputSchema: ns({ saved_id: { type: "string" } }, ["saved_id"]) },
     { name: "studio_publish_saved", description: "Publish Saved version ke Roblox place. Pakai API Key user. Default version_type=Published (langsung live).", inputSchema: ns({ session: { type: "string" }, universe_id: { type: "string" }, place_id: { type: "string" }, saved_id: { type: "string", description: "ID Saved yang mau dipublish" }, version_type: { type: "string", enum: ["Saved", "Published"] } }, ["session", "universe_id", "place_id", "saved_id"]) },
-    // ===== PUBLISH =====
     { name: "studio_list_places", description: "Daftar experience publik milik akun yang login.", inputSchema: ns({ session: { type: "string" } }, ["session"]) },
     { name: "studio_export_file", description: "Simpan scene aktif di app RoStudio sebagai file project (muncul di Saved, bisa di-export ke baseplate baru/saved atau di-publish). Panggil setelah selesai membangun.", inputSchema: ns({ name: { type: "string" }, description: { type: "string" } }, ["name"]) },
     { name: "studio_set_anchored", description: "Anchor / unanchor satu part. Part bergerak (kendaraan, monster, pintu fisika) harus unanchored.", inputSchema: ns({ name: { type: "string" }, anchored: { type: "boolean" } }, ["name"]) },
@@ -889,36 +1173,8 @@ function toolList() {
 }
 
 // ============================================================
-// BRIDGE
+// BRIDGE SPEC
 // ============================================================
-async function bridgeGuard(sess) {
-  const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
-  if (!b?.pairToken || Date.now() - (b.lastSeen || 0) > 45000)
-    throw new Error("Studio Bridge offline. Buka aplikasi RoStudio dan tekan Turn On.");
-  return b;
-}
-async function enqueue(sess, action, args) {
-  const id = `${String(Date.now()).padStart(13, "0")}-${rand(4)}`;
-  await store().setJSON(`bridgeq:${sess.data.deviceId}:${id}`, { id, action, args, createdAt: Date.now(), status: "sent" });
-  return { queued: true, commandId: id };
-}
-async function waitResult(id, ms) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const r = await store().get(`bridge-result:${id}`, { type: "json" });
-    if (r) { try { await store().delete(`bridge-result:${id}`); } catch { /* abaikan */ } return r; }
-    await sleep(350);
-  }
-  return null;
-}
-async function enqueueWait(sess, action, args, ms = 4500) {
-  const q = await enqueue(sess, action, args);
-  const r = await waitResult(q.commandId, ms);
-  if (!r) return { status: "pending", commandId: q.commandId, note: `Belum ada balasan dalam ${ms} ms.` };
-  if (r.status === "error") throw new Error(`App menolak: ${r.result}`);
-  return { status: "success", commandId: q.commandId, result: r.result };
-}
-
 const TRUTHY = (v) => v === true || String(v).toLowerCase() === "true";
 const SHAPES = { block: "Block", ball: "Ball", sphere: "Ball", cylinder: "Cylinder", wedge: "Wedge" };
 const v3s = (v, def, lo, hi) => vec(v, def).map((n) => Math.min(hi, Math.max(lo, n))).map(f2).join(",");
@@ -1015,25 +1271,6 @@ const BRIDGE = {
   },
   studio_preview_scene: { action: "preview_scene", args: () => ({}), wait: R }
 };
-function buildRoom(a) {
-  const x = num(a.x), z = num(a.z), w = clampN(a.width, 12, 100, 24), d = clampN(a.depth, 12, 100, 24), n = String(a.name || "Room");
-  const p = (s, size, pos, col) => mk(`${n}_${s}`, "Block", size, pos, col);
-  return [p("Floor", [w, 1, d], [x, 0.5, z], "Reddish brown"), p("Back", [w, 12, 1], [x, 7, z - d / 2], "Brick yellow"),
-    p("Left", [1, 12, d], [x - w / 2, 7, z], "Brick yellow"), p("Right", [1, 12, d], [x + w / 2, 7, z], "Brick yellow"),
-    p("TableTop", [6, 0.5, 4], [x, 4, z], "Dark orange"), p("TableLeg", [1, 2.75, 1], [x, 2.4, z], "Dark orange"),
-    p("Bed", [6, 2, 9], [x - w / 2 + 4, 2, z - d / 2 + 6], "Bright red"), p("Shelf", [6, 8, 1.5], [x + w / 4, 5, z - d / 2 + 1.5], "Reddish brown")];
-}
-function buildObby(a) {
-  const x = num(a.x), z = num(a.z), count = Math.round(clampN(a.count, 3, 60, 15)), cols = ["Bright blue", "Bright green", "Bright yellow"];
-  const parts = [mk("Obby_Start", "Block", [12, 1, 12], [x, 3, z], "Medium stone grey")];
-  for (let i = 1; i <= count; i++) {
-    const pos = [x + Math.sin(i * 0.9) * 6, 3 + i * 0.8, z - i * 10];
-    parts.push(mk(`Obby_Step${i}`, "Block", [6, 1, 6], pos, cols[i % 3]));
-    if (i % 4 === 0) parts.push(mk(`Kill_${i}`, "Block", [6, 0.4, 1], [pos[0], pos[1] + 0.7, pos[2]], "Bright red"));
-  }
-  return parts;
-}
-const MACROS = { studio_build_room: buildRoom, studio_build_obby: buildObby, studio_build_house: buildHouse, studio_build_tree: buildTree, studio_build_stairs: buildStairs, studio_build_fence: buildFence, studio_build_road: buildRoad };
 
 async function fetchScene(sess) {
   const r = await enqueueWait(sess, "get_scene", {}, W);
@@ -1089,7 +1326,7 @@ async function deleteSaved(sess, id) {
 }
 
 // ============================================================
-// RBXLX EXPORT (v4.4: script/remote sesuai parent, GUI ikut)
+// RBXLX EXPORT
 // ============================================================
 const BRICK = {
   "Bright blue": "#0d69ac", "Bright red": "#c4281c", "Bright green": "#4b974b", "Bright yellow": "#f5cd30",
@@ -1118,63 +1355,6 @@ function scriptTarget(s) {
     return ["StarterPlayer", "StarterPlayerScripts"];
   }
   return SVC_ANY.includes(p) ? [p, null] : ["ReplicatedStorage", null];
-}
-
-// ===== MESH -> WEDGEPART =====
-const MAX_TRI = 1500;
-const vsub = (a, b) => a.map((v, i) => v - b[i]);
-const vadd = (a, b) => a.map((v, i) => v + b[i]);
-const vmul = (a, k) => a.map((v) => v * k);
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const unit = (a) => vmul(a, 1 / (Math.hypot(...a) || 1));
-
-function meshMat([x, y, z]) {
-  const k = Math.PI / 180;
-  const a = Math.cos(x * k), b = Math.sin(x * k), c = Math.cos(y * k), d = Math.sin(y * k), e = Math.cos(z * k), f = Math.sin(z * k);
-  return [[c * e, -c * f, d], [a * f + b * e * d, a * e - b * f * d, -b * c], [b * f - a * e * d, b * e + a * f * d, a * c]];
-}
-// kolom matriks: right, up, back  ->  sudut XYZ (derajat)
-function angles(r, u, b) {
-  const k = 180 / Math.PI, m02 = Math.max(-1, Math.min(1, b[0]));
-  if (Math.abs(m02) > 0.99999) return [Math.atan2(u[2], u[1]) * k, Math.asin(m02) * k, 0];
-  return [Math.atan2(-b[1], b[2]) * k, Math.asin(m02) * k, Math.atan2(-u[0], r[0]) * k];
-}
-
-// Satu segitiga = dua WedgePart tipis
-function triangle(a, b, c, base) {
-  let ab = vsub(b, a), ac = vsub(c, a), bc = vsub(c, b);
-  const x = dot(ab, ab), y = dot(ac, ac), z = dot(bc, bc);
-  if (x > y && x > z) [a, c] = [c, a];
-  else if (y > z && y > x) [a, b] = [b, a];
-  ab = vsub(b, a); ac = vsub(c, a); bc = vsub(c, b);
-  const n = cross(ac, ab);
-  if (Math.hypot(...n) < 1e-4) return [];
-  const right = unit(n), up = unit(cross(bc, right)), back = unit(bc);
-  const h = Math.abs(dot(ab, up));
-  const wedge = (p, q, len, r, bk) => ({ ...base, pos: vmul(vadd(p, q), 0.5), size: [0.05, h, len], rot: angles(r, up, bk) });
-  return [
-    wedge(a, b, Math.abs(dot(ab, back)), right, back),
-    wedge(a, c, Math.abs(dot(ac, back)), vmul(right, -1), vmul(back, -1))
-  ].filter((w) => w.size[1] > 0.001 && w.size[2] > 0.001);
-}
-
-function convert(scene) {
-  let total = 0;
-  const parts = [];
-  for (const p of scene.parts || []) {
-    if (!p.mesh?.v) { parts.push(p); continue; }
-    const v = p.mesh.v, m = meshMat(p.rot || [0, 0, 0]);
-    total += v.length / 9;
-    if (total > MAX_TRI) throw new Error(`Mesh terlalu padat (maks ${MAX_TRI} segitiga). Kurangi Subdivide atau hapus sebagian mesh.`);
-    const point = (i) => {
-      const s = [v[i] * p.size[0], v[i + 1] * p.size[1], v[i + 2] * p.size[2]];
-      return vadd(p.pos, m.map((row) => dot(row, s)));
-    };
-    const base = { name: p.name, cls: "Part", shape: "Wedge", color: p.color, material: p.material, tr: p.tr, anchored: p.anchored, canCollide: p.canCollide, group: p.group || p.name };
-    for (let i = 0; i + 8 < v.length; i += 9) parts.push(...triangle(point(i), point(i + 3), point(i + 6), base));
-  }
-  return { ...scene, parts };
 }
 
 function sceneToRbxlx(scene) {
@@ -1228,7 +1408,6 @@ function sceneToRbxlx(scene) {
     add(svc, `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${escapeXml(r.name || cls)}</string></Properties></Item>`);
   }
 
-  // GUI buatan app: ScreenGui asli + anak-anak, sisanya dibungkus ScreenGui "RoStudioUI"
   const udim2 = (s) => { const v = (String(s || "").match(/-?\d*\.?\d+/g) || []).map(Number); return { xs: v[0] || 0, xo: v[1] || 0, ys: v[2] || 0, yo: v[3] || 0 }; };
   const u2 = (name, s) => { const d = udim2(s); return `<UDim2 name="${name}"><XS>${fx(d.xs)}</XS><XO>${Math.round(d.xo)}</XO><YS>${fx(d.ys)}</YS><YO>${Math.round(d.yo)}</YO></UDim2>`; };
   const c3 = (name, h) => {
@@ -1248,7 +1427,7 @@ function sceneToRbxlx(scene) {
   if (loose.length) guiXml += `\n<Item class="ScreenGui" referent="${ref()}"><Properties><string name="Name">RoStudioUI</string><bool name="ResetOnSpawn">false</bool></Properties>${loose.map(guiItem).join("")}</Item>`;
   if (guiXml.trim()) add("StarterGui", guiXml);
 
-  const svc = (cls, body) => `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${cls}</string></Properties>${body}</Item>`;
+  const svc = (cls, body2) => `<Item class="${cls}" referent="${ref()}"><Properties><string name="Name">${cls}</string></Properties>${body2}</Item>`;
   const wsExtra = `<Item class="Camera" referent="${ref()}"><Properties><string name="Name">Camera</string></Properties></Item><Item class="Terrain" referent="${ref()}"><Properties><string name="Name">Terrain</string></Properties></Item>`;
   const spBody = (spScripts ? `<Item class="StarterPlayerScripts" referent="${ref()}"><Properties><string name="Name">StarterPlayerScripts</string></Properties>${spScripts}</Item>` : "") +
     (spChar ? `<Item class="StarterCharacterScripts" referent="${ref()}"><Properties><string name="Name">StarterCharacterScripts</string></Properties>${spChar}</Item>` : "");
@@ -1269,7 +1448,7 @@ ${svc("Teams", "")}
 }
 
 // ============================================================
-// PUBLISH HELPER (dipakai scene editor, Saved, dan File Asli)
+// PUBLISH HELPERS
 // ============================================================
 async function uploadPlace(sess, uid, pid, bytes, ctype, versionType) {
   const key = await getApiKey(sess);
@@ -1296,7 +1475,6 @@ async function uploadPlace(sess, uid, pid, bytes, ctype, versionType) {
         };
       }
     } catch (e) {
-      // Timeout: upload mungkin sudah diterima, jadi jangan kirim dobel
       status = 0; detail = String(e.message || e).slice(0, 120);
       break;
     }
@@ -1363,6 +1541,9 @@ async function executeTool(name, a, sess) {
   }
 
   switch (name) {
+    case "studio_create_mesh": return await createMesh(a, sess);
+    case "studio_mesh_edit": return await editMesh(a, sess);
+    case "studio_mesh_info": return await meshInfo(a, sess);
     case "studio_get_skill": {
       const k = String(a.name || "").toLowerCase().trim();
       if (!k) return { skills: Object.entries(SKILLS).map(([n, v]) => ({ name: n, title: v.title })), petunjuk: "Panggil studio_get_skill dengan name." };
@@ -1414,7 +1595,6 @@ async function executeTool(name, a, sess) {
       if (allowed && m && m[1] !== allowed) throw new Error("Universe ID ini tidak diizinkan.");
       return await robloxWithKey(await getApiKey(sess), full);
     }
-    case "studio_create_mesh": return await createMesh(a, sess);
     case "studio_status": {
       const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
       if (!b) return { connected: false, message: "Bridge belum terhubung." };
@@ -1424,8 +1604,6 @@ async function executeTool(name, a, sess) {
       await bridgeGuard(sess);
       return reviewScene(await fetchScene(sess));
     }
-
-    // ===== SAVED VERSIONS =====
     case "studio_save_version": {
       await bridgeGuard(sess);
       const scene = await fetchScene(sess);
@@ -1460,8 +1638,6 @@ async function executeTool(name, a, sess) {
       const res = await publishSceneToRoblox(sess, uid, pid, s.scene, a.version_type || "Published");
       return { ...res, saved_id: id, saved_name: s.meta.name, saved_at: s.meta.savedAtStr };
     }
-
-    // ===== PUBLISH =====
     case "studio_list_places": {
       const s = await appSessionUser(String(a.session || ""));
       return { places: await userGames(s.userId), catatan: "Hanya experience publik dengan root place." };
@@ -1588,7 +1764,6 @@ export default async (req) => {
       return json({ has: true, masked: "****" + d.key.slice(-4), createdAt: d.createdAt });
     }
     if (route === "/apikey/reveal" && req.method === "GET") {
-      // Dipakai app untuk upload File Asli besar langsung ke Roblox (tanpa batas 6 MB Netlify)
       const s = await session(req);
       await rateLimit(req, "reveal", 30, 3600 * 1000);
       const encKey = await store().get(`apikey:${s.data.deviceId}`, { type: "json" });
@@ -1601,7 +1776,6 @@ export default async (req) => {
       return json({ ok: true, message: "API Key dihapus." });
     }
 
-    // ===== SAVED VERSIONS =====
     if (route === "/saved/list" && req.method === "GET") {
       const s = await session(req);
       const items = await listSaved(s);
@@ -1649,10 +1823,6 @@ export default async (req) => {
       return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
     }
 
-    // ===== PUBLISH FILE ASLI (.rbxl apa adanya) =====
-    // Large files (up to 20 MiB) are streamed by MainActivity directly to Roblox
-    // using the stored Open Cloud key. This JSON/base64 fallback is intentionally
-    // limited by the serverless request-body ceiling and is not the large-file path.
     if (route === "/publish/raw" && req.method === "POST") {
       const s = await session(req);
       const b = await body(req, 6 * 1024 * 1024);
@@ -1671,6 +1841,7 @@ export default async (req) => {
 
     if (route === "/mcp" && req.method === "POST") return await mcp(req, pathToken);
     if (route === "/mcp") return json({ error: "Method not allowed" }, 405, { allow: "POST" });
+
     if (route === "/bridge/info" && req.method === "GET") {
       const s = await session(req); const b = await store().get(`bridge:${s.data.deviceId}`, { type: "json" });
       return json({ deviceId: s.data.deviceId, pairToken: b?.pairToken || null, connected: !!b?.connected, lastSeen: b?.lastSeen || 0, tunnel: s.data.tunnel === true });
