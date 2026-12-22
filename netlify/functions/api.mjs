@@ -713,6 +713,74 @@ function reviewScene(scene) {
 }
 
 // ============================================================
+
+// ===== MESH LOFT: penampang -> mesh halus =====
+const MESH_TOOL = {
+  name: "studio_create_mesh",
+  description: "Buat mesh halus (bodi mobil, pesawat, kapal, batu, atap lengkung) dari penampang. rings = 2+ penampang berurutan sepanjang benda; tiap ring = titik [x,y,z] koordinat dunia, jumlah dan urutan titiknya sama, mengelilingi bentuk. detail 1-4 menghaluskan antar-ring. Total semua mesh di scene maks 1500 segitiga agar bisa publish.",
+  inputSchema: { type: "object", properties: {
+    name: { type: "string" },
+    rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } },
+    detail: { type: "number" }, color: { type: "string" }, material: { type: "string" },
+    transparency: { type: "number" }, smooth: { type: "boolean" }
+  }, required: ["name", "rings"] }
+};
+
+function loftMesh(a) {
+  const R = a.rings;
+  const n = R?.[0]?.length;
+  if (!Array.isArray(R) || R.length < 2 || n < 3 || R.some((r) => r.length !== n || r.some((p) => p.length !== 3 || !p.every(Number.isFinite))))
+    throw new Error("rings: minimal 2 ring, tiap ring punya jumlah titik [x,y,z] yang sama (min 3).");
+  const d = Math.round(Math.min(4, Math.max(1, Number(a.detail) || 2)));
+  // Catmull-Rom antar ring supaya lengkungnya mulus
+  const S = [];
+  for (let s = 0; s < R.length - 1; s++) {
+    const [p0, p1, p2, p3] = [R[Math.max(0, s - 1)], R[s], R[s + 1], R[Math.min(R.length - 1, s + 2)]];
+    for (let k = 0; k < d; k++) {
+      const t = k / d;
+      S.push(p1.map((q, i) => q.map((v, j) => 0.5 * (2 * v + (p2[i][j] - p0[i][j]) * t +
+        (2 * p0[i][j] - 5 * v + 4 * p2[i][j] - p3[i][j]) * t * t + (3 * v - p0[i][j] - 3 * p2[i][j] + p3[i][j]) * t * t * t))));
+    }
+  }
+  S.push(R[R.length - 1]);
+  let T = [];
+  for (let s = 0; s < S.length - 1; s++) for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n, A = S[s], B = S[s + 1];
+    T.push([A[i], A[j], B[j]], [A[i], B[j], B[i]]);
+  }
+  [[S[0], true], [S[S.length - 1], false]].forEach(([r, front]) => {
+    const m = [0, 1, 2].map((k) => r.reduce((x, p) => x + p[k], 0) / n);
+    for (let i = 0; i < n; i++) { const j = (i + 1) % n; T.push(front ? [m, r[j], r[i]] : [m, r[i], r[j]]); }
+  });
+  const volume = T.reduce((x, [p, q, r]) => x + p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]), 0);
+  if (volume < 0) T = T.map(([p, q, r]) => [p, r, q]);
+  const pts = T.flat();
+  const lo = [0, 1, 2].map((k) => Math.min(...pts.map((p) => p[k])));
+  const hi = [0, 1, 2].map((k) => Math.max(...pts.map((p) => p[k])));
+  const size = hi.map((v, k) => Math.max(0.05, v - lo[k]));
+  const pos = hi.map((v, k) => (v + lo[k]) / 2);
+  const v = pts.flatMap((p) => p.map((x, k) => Math.round(((x - pos[k]) / size[k]) * 10000) / 10000));
+  return {
+    name: String(a.name || "Mesh"), cls: "Part", shape: "Block", size, pos, rot: [0, 0, 0],
+    color: String(a.color || "Bright red"), material: String(a.material || "Metal"),
+    tr: Math.min(1, Math.max(0, Number(a.transparency) || 0)), anchored: true, canCollide: true,
+    mesh: { v, smooth: a.smooth !== false }
+  };
+}
+
+async function createMesh(a, sess) {
+  await bridgeGuard(sess);
+  const part = loftMesh(a);
+  const scene = await fetchScene(sess);
+  const parts = (scene.parts || []).filter((p) => p.name !== part.name);
+  const total = [...parts, part].reduce((x, p) => x + (p.mesh?.v?.length || 0) / 9, 0);
+  if (total > MAX_TRI) throw new Error(`Total ${total} segitiga, maks ${MAX_TRI}. Turunkan detail atau jumlah ring.`);
+  part.id = `mesh-${Date.now().toString(36)}-${rand(3)}`;
+  const r = await enqueueWait(sess, "load_saved_scene", { scene: { ...scene, parts: [...parts, part] } }, W);
+  return { ...r, name: part.name, segitiga: part.mesh.v.length / 9 };
+}
+
+// ============================================================
 // TOOL LIST
 // ============================================================
 function toolList() {
@@ -753,6 +821,7 @@ function toolList() {
   const ns = (props, req) => ({ type: "object", properties: props, ...(req ? { required: req } : {}) });
   const xz = { x: { type: "number" }, z: { type: "number" } };
   return [
+    MESH_TOOL,
     { name: "studio_get_skill", description: "BACA DULU sebelum membangun. Tanpa name = daftar skill. Baca juga skill quality; untuk script: leaderboard, obby_script, sprint_ui, monster.", inputSchema: ns({ name: { type: "string" } }) },
     { name: "studio_builder_prompt", description: "Panduan singkat.", inputSchema: ns({ template: { type: "string" } }) },
     { name: "get_universe", description: "Info universe Roblox.", inputSchema: ns({ universe_id: { type: "string" } }, ["universe_id"]) },
@@ -1345,6 +1414,7 @@ async function executeTool(name, a, sess) {
       if (allowed && m && m[1] !== allowed) throw new Error("Universe ID ini tidak diizinkan.");
       return await robloxWithKey(await getApiKey(sess), full);
     }
+    case "studio_create_mesh": return await createMesh(a, sess);
     case "studio_status": {
       const b = await store().get(`bridge:${sess.data.deviceId}`, { type: "json" });
       if (!b) return { connected: false, message: "Bridge belum terhubung." };
@@ -1540,104 +1610,4 @@ export default async (req) => {
     if (route === "/saved/get" && req.method === "GET") {
       const s = await session(req);
       const id = String(url.searchParams.get("id") || "").trim();
-      if (!id) throw httpErr(400, "id wajib diisi.");
-      const r = await getSaved(s, id);
-      return json({ ok: true, id, meta: r.meta, scene: r.scene });
-    }
-    if (route === "/saved/save" && req.method === "POST") {
-      const s = await session(req);
-      const b = await body(req, 5.5 * 1024 * 1024);
-      const name = String(b.name || "").trim();
-      if (!name) throw httpErr(400, "name wajib diisi.");
-      let scene;
-      if (typeof b.scene === "string" && b.scene.trim()) { try { scene = JSON.parse(b.scene); } catch { throw httpErr(400, "scene bukan JSON valid."); } }
-      else if (b.scene && typeof b.scene === "object") scene = b.scene;
-      else throw httpErr(400, "scene wajib diisi.");
-      const meta = await saveVersion(s, name, scene);
-      return json({ ok: true, ...meta });
-    }
-    if (route === "/saved/delete" && req.method === "POST") {
-      const s = await session(req);
-      const b = await body(req, 4096);
-      const id = String(b.id || "").trim();
-      if (!id) throw httpErr(400, "id wajib diisi.");
-      await deleteSaved(s, id);
-      return json({ ok: true });
-    }
-    if (route === "/saved/publish" && req.method === "POST") {
-      const s = await session(req);
-      const b = await body(req, 4096);
-      const id = String(b.id || "").trim();
-      const uid2 = String(b.universe_id || "").trim();
-      const pid = String(b.place_id || "").trim();
-      const vt = b.version_type === "Saved" ? "Saved" : "Published";
-      if (!id) throw httpErr(400, "id wajib diisi.");
-      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
-      await appSessionUser(String(b.session || ""));
-      const saved = await getSaved(s, id);
-      const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt);
-      return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
-    }
-
-    // ===== PUBLISH FILE ASLI (.rbxl apa adanya) =====
-    // Large files (up to 20 MiB) are streamed by MainActivity directly to Roblox
-    // using the stored Open Cloud key. This JSON/base64 fallback is intentionally
-    // limited by the serverless request-body ceiling and is not the large-file path.
-    if (route === "/publish/raw" && req.method === "POST") {
-      const s = await session(req);
-      const b = await body(req, 6 * 1024 * 1024);
-      const uid2 = String(b.universe_id || "").trim();
-      const pid = String(b.place_id || "").trim();
-      const vt = b.version_type === "Saved" ? "Saved" : "Published";
-      if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
-      const allowed = process.env.ALLOWED_UNIVERSE_ID || "";
-      if (allowed && uid2 !== allowed) throw httpErr(403, "Universe ID ini tidak diizinkan.");
-      await appSessionUser(String(b.session || ""));
-      const bytes = Buffer.from(String(b.data_b64 || ""), "base64");
-      if (bytes.length < 64 || bytes.subarray(0, 8).toString("latin1") !== "<roblox!") throw httpErr(400, "File bukan .rbxl yang valid.");
-      const res = await uploadPlace(s, uid2, pid, bytes, "application/octet-stream", vt);
-      return json({ ...res, source: "raw_rbxl" });
-    }
-
-    if (route === "/mcp" && req.method === "POST") return await mcp(req, pathToken);
-    if (route === "/mcp") return json({ error: "Method not allowed" }, 405, { allow: "POST" });
-    if (route === "/bridge/info" && req.method === "GET") {
-      const s = await session(req); const b = await store().get(`bridge:${s.data.deviceId}`, { type: "json" });
-      return json({ deviceId: s.data.deviceId, pairToken: b?.pairToken || null, connected: !!b?.connected, lastSeen: b?.lastSeen || 0, tunnel: s.data.tunnel === true });
-    }
-    if (route === "/bridge/poll" && req.method === "GET") {
-      const pair = url.searchParams.get("pair") || ""; const deviceId = url.searchParams.get("device") || "";
-      const b = await store().get(`bridge:${deviceId}`, { type: "json" });
-      if (!b || !eq(pair, b.pairToken)) return json({ error: "Pair token salah." }, 401);
-      b.connected = true; b.lastSeen = Date.now(); await store().setJSON(`bridge:${deviceId}`, b);
-      const listed = await store().list({ prefix: `bridgeq:${deviceId}:` });
-      const keys = listed.blobs.map((x) => x.key).sort().slice(0, 15);
-      const commands = [];
-      for (const key of keys) {
-        const cmd = await store().get(key, { type: "json" });
-        await store().delete(key);
-        if (!cmd || cmd.status !== "sent") continue;
-        if (Date.now() - (cmd.createdAt || 0) > 120000) continue;
-        commands.push(cmd);
-      }
-      return json({ ok: true, commands });
-    }
-    if (route === "/bridge/result" && req.method === "POST") {
-      const b = await body(req, 1024 * 1024);
-      const state = await store().get(`bridge:${b.deviceId}`, { type: "json" });
-      if (!state || !eq(b.pairToken, state.pairToken)) return json({ error: "Pair token salah." }, 401);
-      if (b.commandId) {
-        await store().setJSON(`bridge-result:${b.commandId}`, { status: b.ok ? "success" : "error", result: String(b.result ?? "").slice(0, 900000), at: Date.now() });
-      }
-      state.connected = true; state.lastSeen = Date.now(); await store().setJSON(`bridge:${b.deviceId}`, state);
-      return json({ ok: true });
-    }
-    if (route === "/log/crash" && req.method === "POST") {
-      await rateLimit(req, "crash", 20, 3600 * 1000);
-      const b = await body(req, 8192);
-      await store().setJSON(`crash:${Date.now()}:${rand(4)}`, { trace: String(b.trace || "").slice(0, 4000), device: String(b.device || "").slice(0, 80), ts: Number(b.ts) || 0, at: Date.now() });
-      return json({ ok: true });
-    }
-    return json({ error: "Route tidak ditemukan." }, 404);
-  } catch (e) { return json({ error: e.message || String(e) }, e.status || 400); }
-};
+      if (!id) thr
