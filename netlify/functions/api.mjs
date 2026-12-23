@@ -1983,6 +1983,8 @@ async function executeTool(name, a, sess) {
 async function mcp(req, pathToken = "") {
   const s = await session(req, pathToken);
   const rpc = await body(req, 5.5 * 1024 * 1024);
+  if (!rpc || typeof rpc !== "object" || Array.isArray(rpc) || typeof rpc.method !== "string")
+    return json({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32600, message: "Request tidak valid." } });
   const id = rpc.id ?? null;
   const result = (r) => json({ jsonrpc: "2.0", id, result: r });
   const error = (code, message) => json({ jsonrpc: "2.0", id, error: { code, message } });
@@ -2029,7 +2031,7 @@ export default async (req) => {
   let route = url.searchParams.get("r") || "";
   let pathToken = "";
   const pm = url.pathname.match(/\/mcp\/([^/]+)\/?$/);
-  if (pm) { route = "/mcp"; pathToken = decodeURIComponent(pm[1]); }
+  if (pm) { route = "/mcp"; try { pathToken = decodeURIComponent(pm[1]); } catch { pathToken = pm[1]; } }
   if (!route) route = "/health";
 
   try {
@@ -2131,9 +2133,11 @@ export default async (req) => {
       const vt = b.version_type === "Saved" ? "Saved" : "Published";
       if (!id) throw httpErr(400, "id wajib diisi.");
       if (!/^\d+$/.test(pid) || !/^\d+$/.test(uid2)) throw httpErr(400, "universe_id dan place_id harus angka.");
-      await appSessionUser(String(b.session || ""));
+      const allowed = process.env.ALLOWED_UNIVERSE_ID || "";
+      if (allowed && uid2 !== allowed) throw httpErr(403, "Universe ID ini tidak diizinkan.");
+      const user = await appSessionUser(String(b.session || ""));
       const saved = await getSaved(s, id);
-      const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt, (await appSessionUser(String(b.session || ""))).userId);
+      const res = await publishSceneToRoblox(s, uid2, pid, saved.scene, vt, user.userId);
       return json({ ...res, saved_id: id, saved_name: saved.meta.name, saved_at: saved.meta.savedAtStr });
     }
 
@@ -2217,11 +2221,12 @@ function rsFind(sc, path) {
 }
 
 const RS = {
-  rs_get_tree: { d: "Daftar path, class. Filter opsional: path, name, offset.", p: ["path", "name", "offset"],
+  rs_get_tree: { d: "Daftar path, class, jumlah anak. Filter opsional: path, name, class; halaman: limit (default 200), offset.", p: ["path", "name", "class", "limit", "offset"],
     run: (sc, a) => {
-      const all = rsIndex(sc).filter((x) => (!a.path || x.path === a.path || x.path.startsWith(a.path + ".")) && (!a.name || x.path.toLowerCase().includes(String(a.name).toLowerCase())));
-      const from = Number(a.offset) || 0;
-      return { total: all.length, items: all.slice(from, from + 200).map((x) => ({ path: x.path, class: x.cls })), next_offset: from + 200 < all.length ? from + 200 : null };
+      const idx = rsIndex(sc), root = String(a.path || "").replace(/^game\./, "");
+      const all = idx.filter((x) => (!root || x.path === root || x.path.startsWith(root + ".")) && (!a.class || x.cls === a.class) && (!a.name || String(x.o.name).toLowerCase().includes(String(a.name).toLowerCase())));
+      const from = Math.max(0, Number(a.offset) || 0), lim = Math.min(2000, Math.max(1, Number(a.limit) || 200));
+      return { total: all.length, items: all.slice(from, from + lim).map((x) => ({ path: x.path, class: x.cls, children: idx.filter((y) => y.path.startsWith(x.path + ".")).length })), next_offset: from + lim < all.length ? from + lim : null };
     } },
   rs_get_source: { d: "Source script bernomor baris.", p: ["path", "start_line", "end_line"], req: ["path"],
     run: (sc, a) => {
@@ -2242,7 +2247,7 @@ const RS = {
       x.o.source = String(a.source);
       return { path: x.path };
     } },
-  rs_set_properties: { d: "Ubah beberapa properti sekaligus, mis. {\"Position\":[0,5,0],\"Color\":\"White\"}.", p: ["path", "properties"], req: ["path", "properties"], edit: true,
+  rs_set_properties: { d: "Ubah beberapa properti sekaligus, mis. {\"Position\":[0,5,0],\"Color\":\"White\"}. attributes (khusus part): {nama: nilai, atau null untuk hapus}.", p: ["path", "properties", "attributes"], req: ["path"], edit: true,
     run: (sc, a) => {
       const x = rsFind(sc, a.path);
       for (const [k, v] of Object.entries(a.properties || {})) {
@@ -2252,6 +2257,11 @@ const RS = {
         if (key === "rot" && !("rot" in x.o)) key = "rotation";
         if (key === "tr" && !("tr" in x.o)) key = "transparency";
         x.o[key] = Array.isArray(v) && typeof x.o[key] === "string" ? v.join(",") : v;
+      }
+      if (a.attributes) {
+        if (x.list !== "parts") throw new Error("Atribut baru didukung untuk part.");
+        x.o.attrs ||= {};
+        for (const [k, v] of Object.entries(a.attributes)) { if (v === null) delete x.o.attrs[k]; else x.o.attrs[k] = v; }
       }
       return { path: x.path };
     } },
@@ -2272,6 +2282,22 @@ const RS = {
     } }
 };
 
+RS.rs_move_instance = { d: "Pindah parent dan/atau ganti nama. parent: Workspace atau Workspace.NamaModel untuk part; service untuk script/remote.", p: ["path", "name", "parent"], req: ["path"], edit: true,
+  run: (sc, a) => {
+    const x = rsFind(sc, a.path);
+    if (a.name) x.o.name = String(a.name);
+    if (a.parent) {
+      const parent = String(a.parent).replace(/^game\./, "");
+      if (x.list === "parts") {
+        if (parent !== "Workspace" && !parent.startsWith("Workspace.")) throw new Error("Part hanya bisa di Workspace.");
+        x.o.group = parent.slice("Workspace.".length);
+      } else if (x.list === "guis") throw new Error("Parent GUI belum bisa dipindah.");
+      else x.o.parent = parent;
+    }
+    const path = rsIndex(sc).find((y) => y.o === x.o).path;
+    rsFind(sc, path);
+    return { path };
+  } };
 RS.rs_create = { d: "Buat instance: class Part/WedgePart/SpawnLocation/Script/LocalScript/ModuleScript/RemoteEvent/RemoteFunction.", p: ["class", "name", "parent", "properties", "source"], req: ["class", "name"], edit: true,
   run: (sc, a) => {
     const c = a.class, name = String(a.name), props = a.properties || {};
@@ -2299,18 +2325,43 @@ RS.rs_batch = { d: "Banyak perubahan sekaligus dalam satu kali kirim; gagal satu
     if (!t?.run) throw new Error(`ops[${i}]: tool tidak valid.`);
     try { return t.run(sc, op); } catch (e) { throw new Error(`ops[${i}]: ${e.message}`); }
   }) }) };
+RS.rs_session_info = { d: "Ringkasan scene aktif: jumlah part, script, remote, GUI. Panggil pertama kali.", p: [],
+  run: (sc) => ({ parts: (sc.parts || []).length, scripts: (sc.scripts || []).length, remotes: (sc.remotes || []).length, guis: (sc.guis || []).length }) };
+RS.rs_undo = { d: "Undo perubahan part terakhir di editor. Script, remote, dan GUI TIDAK ikut kembali.", p: [] };
+RS.rs_frame_shot = { d: "Arahkan kamera ke part/model lalu ambil gambarnya. target: path, mis. Workspace.Rumah. bearing: arah lihat dalam derajat.", p: ["target", "bearing"], req: ["target"] };
 RS.rs_screenshot = { d: "Gambar viewport editor di HP, untuk memeriksa hasil secara visual.", p: [] };
 
-const RS_TYPES = { ops: "array", offset: "number", start_line: "number", end_line: "number", properties: "object", paths: "array" };
+const RS_TYPES = { ops: "array", offset: "number", limit: "number", bearing: "number", attributes: "object", start_line: "number", end_line: "number", properties: "object", paths: "array" };
 const RS_TOOLS = Object.entries(RS).map(([name, t]) => ({
   name, description: t.d,
   inputSchema: { type: "object", required: t.req || [],
     properties: Object.fromEntries(t.p.map((k) => [k, { type: RS_TYPES[k] || "string", ...(k === "paths" ? { items: { type: "string" } } : k === "ops" ? { items: { type: "object" } } : {}) }])) }
 }));
 
+// Hitung posisi kamera dari kotak pembatas target (rotasi part diabaikan)
+function rsFrame(sc, a) {
+  const t = String(a.target || "").replace(/^game\./, "");
+  const parts = rsIndex(sc).filter((x) => x.list === "parts" && (x.path === t || x.path.startsWith(t + "."))).map((x) => x.o);
+  if (!parts.length) throw new Error(`Tidak ada part di: ${t}`);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const p of parts) {
+    const pos = vec(p.pos ?? p.position, [0, 0, 0]), size = vec(p.size, [4, 1, 2]);
+    for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], pos[i] - size[i] / 2); hi[i] = Math.max(hi[i], pos[i] + size[i] / 2); }
+  }
+  const [x, y, z] = lo.map((v, i) => (v + hi[i]) / 2);
+  const radius = Math.hypot(...hi.map((v, i) => v - lo[i])) / 2;
+  const theta = a.bearing === undefined ? 0.7 : (Number(a.bearing) || 0) * Math.PI / 180;
+  return { x, y, z, distance: Math.max(6, radius * 2.6), theta, phi: 0.5 };
+}
+
 async function rsRun(name, a, sess) {
   await bridgeGuard(sess);
-  if (name === "rs_screenshot") {
+  if (name === "rs_undo") return enqueueWait(sess, "undo", {}, W);
+  if (name === "rs_frame_shot") {
+    const cam = await enqueueWait(sess, "set_camera", rsFrame(await fetchScene(sess), a), W);
+    if (cam.status !== "success") throw new Error("App belum bisa mengatur kamera.");
+  }
+  if (name === "rs_screenshot" || name === "rs_frame_shot") {
     const shot = await enqueueWait(sess, "screenshot", {}, W);
     if (shot.status !== "success") throw new Error("App belum membalas screenshot.");
     return { image: shot.result };
