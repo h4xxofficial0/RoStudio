@@ -2005,6 +2005,7 @@ async function mcp(req, pathToken = "") {
   if (rpc.method === "tools/call") {
     try {
       const out = await executeTool(String(rpc.params?.name || ""), rpc.params?.arguments || {}, s);
+      if (out?.image) return result({ content: [{ type: "image", data: out.image, mimeType: "image/jpeg" }], isError: false });
       return result({ content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }], isError: false });
     } catch (e) {
       return result({ content: [{ type: "text", text: `ERROR: ${e.message}` }], isError: true });
@@ -2195,3 +2196,133 @@ export default async (req) => {
     return json({ error: "Route tidak ditemukan." }, 404);
   } catch (e) { return json({ error: e.message || String(e) }, e.status || 400); }
 };
+// ===== TOOL ALA RUSTUDIO =====
+// Tempel seluruh isi file ini di PALING BAWAH api.mjs. Tidak perlu ubah baris lain.
+const RS_PART = { Name: "name", Size: "size", Position: "pos", Rotation: "rot", Color: "color", Material: "material", Transparency: "tr", Anchored: "anchored", CanCollide: "canCollide", Shape: "shape" };
+
+function rsIndex(sc) {
+  const out = [];
+  const add = (list, o, cls, path) => out.push({ list, o, cls, path });
+  for (const p of sc.parts || []) add("parts", p, p.cls === "SpawnLocation" ? p.cls : p.shape === "Wedge" ? "WedgePart" : "Part", ["Workspace", p.group, p.name]);
+  for (const s of sc.scripts || []) add("scripts", s, s.type || "Script", [...scriptTarget(s), s.name]);
+  for (const r of sc.remotes || []) add("remotes", r, r.type || "RemoteEvent", [r.parent || "ReplicatedStorage", r.name]);
+  for (const g of sc.guis || []) add("guis", g, g.type || "Frame", ["StarterGui", g.name]);
+  return out.map((x) => ({ ...x, path: x.path.filter(Boolean).join(".") }));
+}
+function rsFind(sc, path) {
+  const p = String(path || "").replace(/^game\./, "");
+  const hit = rsIndex(sc).filter((x) => x.path === p);
+  if (hit.length !== 1) throw new Error(hit.length ? `Path ganda (${hit.length}), ganti nama dulu: ${p}` : `Tidak ditemukan: ${p}. Cek rs_get_tree.`);
+  return hit[0];
+}
+
+const RS = {
+  rs_get_tree: { d: "Daftar path, class. Filter opsional: path, name, offset.", p: ["path", "name", "offset"],
+    run: (sc, a) => {
+      const all = rsIndex(sc).filter((x) => (!a.path || x.path === a.path || x.path.startsWith(a.path + ".")) && (!a.name || x.path.toLowerCase().includes(String(a.name).toLowerCase())));
+      const from = Number(a.offset) || 0;
+      return { total: all.length, items: all.slice(from, from + 200).map((x) => ({ path: x.path, class: x.cls })), next_offset: from + 200 < all.length ? from + 200 : null };
+    } },
+  rs_get_source: { d: "Source script bernomor baris.", p: ["path", "start_line", "end_line"], req: ["path"],
+    run: (sc, a) => {
+      const lines = String(rsFind(sc, a.path).o.source ?? "").split("\n");
+      const s = Math.max(1, Number(a.start_line) || 1), e = Number(a.end_line) || lines.length;
+      return lines.slice(s - 1, e).map((l, i) => `${s + i}: ${l}`).join("\n");
+    } },
+  rs_grep_scripts: { d: "Cari teks di semua script.", p: ["pattern"], req: ["pattern"],
+    run: (sc, a) => rsIndex(sc).filter((x) => x.list === "scripts").flatMap((x) =>
+      String(x.o.source ?? "").split("\n").map((l, i) => (l.includes(a.pattern) ? `${x.path}:${i + 1}: ${l}` : null)).filter(Boolean)).slice(0, 200).join("\n") || "Tidak ada hasil." },
+  rs_get_properties: { d: "Properti satu instance.", p: ["path"], req: ["path"],
+    run: (sc, a) => { const x = rsFind(sc, a.path); const { source, mesh, ...rest } = x.o; return { path: x.path, class: x.cls, properties: rest, sourceLength: source?.length }; } },
+  rs_set_source: { d: "Ganti Source script.", p: ["path", "source"], req: ["path", "source"], edit: true,
+    run: (sc, a) => {
+      const x = rsFind(sc, a.path);
+      if (x.list !== "scripts") throw new Error("Bukan script.");
+      guardRemote(a.source);
+      x.o.source = String(a.source);
+      return { path: x.path };
+    } },
+  rs_set_properties: { d: "Ubah beberapa properti sekaligus, mis. {\"Position\":[0,5,0],\"Color\":\"White\"}.", p: ["path", "properties"], req: ["path", "properties"], edit: true,
+    run: (sc, a) => {
+      const x = rsFind(sc, a.path);
+      for (const [k, v] of Object.entries(a.properties || {})) {
+        let key = x.list === "parts" ? RS_PART[k] : k === "Name" ? "name" : { Text: "text", Size: "size", Position: "position", BackgroundColor3: "backgroundColor", TextColor3: "textColor" }[k];
+        if (!key || (x.list !== "guis" && x.list !== "parts" && k !== "Name")) throw new Error(`Properti belum didukung: ${k}`);
+        if (key === "pos" && !("pos" in x.o)) key = "position";
+        if (key === "rot" && !("rot" in x.o)) key = "rotation";
+        if (key === "tr" && !("tr" in x.o)) key = "transparency";
+        x.o[key] = Array.isArray(v) && typeof x.o[key] === "string" ? v.join(",") : v;
+      }
+      return { path: x.path };
+    } },
+  rs_delete_instances: { d: "Hapus banyak instance sekaligus.", p: ["paths"], req: ["paths"], edit: true,
+    run: (sc, a) => {
+      const hits = a.paths.map((p) => rsFind(sc, p));
+      for (const h of hits) sc[h.list] = sc[h.list].filter((o) => o !== h.o);
+      return { deleted: hits.map((h) => h.path) };
+    } },
+  rs_clone_instance: { d: "Salin instance dengan nama baru.", p: ["path", "name"], req: ["path", "name"], edit: true,
+    run: (sc, a) => {
+      const x = rsFind(sc, a.path);
+      if (sc[x.list].some((o) => o.name === a.name)) throw new Error("Nama sudah dipakai.");
+      const copy = { ...structuredClone(x.o), name: String(a.name) };
+      delete copy.id;
+      sc[x.list].push(copy);
+      return { name: copy.name };
+    } }
+};
+
+RS.rs_create = { d: "Buat instance: class Part/WedgePart/SpawnLocation/Script/LocalScript/ModuleScript/RemoteEvent/RemoteFunction.", p: ["class", "name", "parent", "properties", "source"], req: ["class", "name"], edit: true,
+  run: (sc, a) => {
+    const c = a.class, name = String(a.name), props = a.properties || {};
+    let list, o;
+    if (["Part", "WedgePart", "SpawnLocation"].includes(c)) {
+      list = "parts";
+      o = { name, cls: c === "SpawnLocation" ? c : "Part", shape: c === "WedgePart" ? "Wedge" : "Block", size: [4, 1, 2], pos: [0, 0.5, 0], rot: [0, 0, 0], color: "Medium stone grey", material: "Plastic", tr: 0, anchored: true, canCollide: true };
+      const group = String(a.parent || "").replace(/^(game\.)?Workspace\.?/, "");
+      if (group) o.group = group;
+      for (const [k, v] of Object.entries(props)) { if (!RS_PART[k] || k === "Name") throw new Error(`Properti belum didukung: ${k}`); o[RS_PART[k]] = v; }
+    } else if (SCRIPT_TYPES.includes(c)) {
+      guardRemote(a.source);
+      list = "scripts"; o = { name, type: c, source: String(a.source || ""), parent: a.parent };
+    } else if (c === "RemoteEvent" || c === "RemoteFunction") {
+      list = "remotes"; o = { name, type: c, parent: a.parent || "ReplicatedStorage" };
+    } else throw new Error(`Class belum didukung: ${c}`);
+    (sc[list] ||= []).push(o);
+    const made = rsIndex(sc).find((x) => x.o === o).path;
+    rsFind(sc, made);
+    return { path: made };
+  } };
+RS.rs_batch = { d: "Banyak perubahan sekaligus dalam satu kali kirim; gagal satu, batal semua. ops: [{tool:\"rs_create\", ...argumen}].", p: ["ops"], req: ["ops"], edit: true,
+  run: (sc, a) => ({ results: a.ops.map((op, i) => {
+    const t = Object.hasOwn(RS, op.tool) && op.tool !== "rs_batch" ? RS[op.tool] : null;
+    if (!t?.run) throw new Error(`ops[${i}]: tool tidak valid.`);
+    try { return t.run(sc, op); } catch (e) { throw new Error(`ops[${i}]: ${e.message}`); }
+  }) }) };
+RS.rs_screenshot = { d: "Gambar viewport editor di HP, untuk memeriksa hasil secara visual.", p: [] };
+
+const RS_TYPES = { ops: "array", offset: "number", start_line: "number", end_line: "number", properties: "object", paths: "array" };
+const RS_TOOLS = Object.entries(RS).map(([name, t]) => ({
+  name, description: t.d,
+  inputSchema: { type: "object", required: t.req || [],
+    properties: Object.fromEntries(t.p.map((k) => [k, { type: RS_TYPES[k] || "string", ...(k === "paths" ? { items: { type: "string" } } : k === "ops" ? { items: { type: "object" } } : {}) }])) }
+}));
+
+async function rsRun(name, a, sess) {
+  await bridgeGuard(sess);
+  if (name === "rs_screenshot") {
+    const shot = await enqueueWait(sess, "screenshot", {}, W);
+    if (shot.status !== "success") throw new Error("App belum membalas screenshot.");
+    return { image: shot.result };
+  }
+  const sc = await fetchScene(sess);
+  const out = RS[name].run(sc, a);
+  if (!RS[name].edit) return out;
+  const r = await enqueueWait(sess, "sync_scene", { scene: sc }, W);
+  return { ...out, status: r.status };
+}
+
+// Sambungkan ke MCP tanpa mengubah kode lama
+const rsBaseList = toolList, rsBaseExec = executeTool;
+toolList = () => [...rsBaseList(), ...RS_TOOLS];
+executeTool = (n, a, s) => (Object.hasOwn(RS, n) ? rsRun(n, a, s) : rsBaseExec(n, a, s));
