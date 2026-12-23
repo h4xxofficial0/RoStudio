@@ -2364,7 +2364,7 @@ async function rsRun(name, a, sess) {
   if (name === "rs_screenshot" || name === "rs_frame_shot") {
     const shot = await enqueueWait(sess, "screenshot", {}, W);
     if (shot.status !== "success") throw new Error("App belum membalas screenshot.");
-    return { image: shot.result };
+    return { image: String(shot.result).split(" ")[0] }; // buang teks tambahan setelah base64
   }
   const sc = await fetchScene(sess);
   const out = RS[name].run(sc, a);
