@@ -1,10 +1,10 @@
 // ============================================================
-// RoStudio API v5.1.0
-//  - mesh custom jadi WedgePart saat Publish / Export / Saved, halaman status
+// RoStudio API v5.4.0
+//  - mesh custom dibangun pakai EditableMesh saat Publish / Export / Saved, halaman status
 //  - API Key Roblox per-user (encrypted di Netlify Blob)
 //  - SAVED versions: nama + tanggal, bisa di-publish jadi Published
 //  - hasil tool bridge dikembalikan ke AI
-//  - tool makro, review scene, skill registry
+//  - review scene, skill registry
 //  - /publish/raw = upload file .rbxl asli apa adanya (jalur JSON kecil)
 //  - Android mengunggah file .rbxl hingga 20 MiB langsung secara streaming ke Roblox Open Cloud
 //  - export script/remote sesuai parent, GUI ikut ter-export
@@ -13,7 +13,7 @@
 import { getStore } from "@netlify/blobs";
 import { randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from "node:crypto";
 
-const VERSION = "5.1.0";
+const VERSION = "5.4.0";
 const MAX_SCENE_XML_BYTES = 2.5 * 1024 * 1024;
 const PROTOCOL = "2025-03-26";
 const store = () => getStore({ name: "rostudio-data", consistency: "strong" });
@@ -116,7 +116,7 @@ const CONVENTIONS = [
   "- Wedge: sisi tegak di +Z, permukaan miring turun ke -Z.",
   "- Ball: pakai angka sama di ketiga sumbu.",
   "- Beri nama unik dan deskriptif (Wall_Front, Roof_Main). Nama dipakai untuk update/delete.",
-  "- Maksimal 500 part per panggilan batch. Pakai tool studio_build_* kalau ada.",
+  "- Maksimal 500 part per panggilan batch.",
   "- Warna BrickColor valid: Bright blue, Bright red, Bright green, Bright yellow, White, Black, Medium stone grey, Dark stone grey, Reddish brown, Cyan, Light blue, Gold, Silver, dll.",
   "- Material: Plastic, Neon, Glass, Metal, Wood, Concrete, Grass, Ice."
 ].join("\n");
@@ -127,54 +127,13 @@ const SKILLS = {
     title: "Alur kerja membangun scene",
     body: [
       "ALUR KERJA",
-      "1. studio_get_skill(conventions) lalu skill topik (house, city, vehicle, obby, gui, scripting, lighting).",
+      "1. studio_get_skill(conventions) lalu skill teknis bila perlu (gui, scripting, lighting).",
       "2. studio_status untuk memastikan app terhubung.",
-      "3. Bangun dengan tool makro (studio_build_house, studio_build_tree, studio_build_stairs, studio_build_fence, studio_build_road) atau studio_batch_parts.",
+      "3. Rancang bentuk, ukuran, dan warna sendiri sesuai permintaan, lalu bangun dengan studio_batch_parts, studio_create_model, atau tool mesh.",
       "4. studio_review_scene, perbaiki temuan.",
       "5. Tambahkan studio_create_light, studio_set_lighting, script/remote/GUI bila diminta.",
       "6. studio_get_stats untuk ringkasan akhir.",
       "7. Untuk simpan versi: studio_save_version (nama + tanggal), lalu studio_publish_saved untuk publish ke Published."
-    ].join("\n")
-  },
-  house: {
-    title: "Rumah",
-    body: [
-      "RUMAH",
-      "- Gunakan studio_build_house (width, depth, height, wallColor, roofColor).",
-      "- Ukuran nyaman: 32x28 dan tinggi 14. Lebar pintu 6, tinggi 10.",
-      "- Warna serasi: White + Medium stone grey + Bright red (atap).",
-      "- Tambah pagar (studio_build_fence) dan pohon (studio_build_tree) di sekeliling.",
-      "- Lampu: studio_create_light di dekat pintu."
-    ].join("\n")
-  },
-  city: {
-    title: "Kota",
-    body: [
-      "KOTA",
-      "- Jalan (studio_build_road) membentuk grid, blok 60-80 stud.",
-      "- Gedung Block 12x(12..40)x12 warna Medium/Dark stone grey, variasikan tinggi.",
-      "- Trotoar tinggi 0.4 selebar 4 di tepi jalan.",
-      "- Pohon tiap 15-20 stud, lampu jalan Cylinder + Ball Neon kuning."
-    ].join("\n")
-  },
-  vehicle: {
-    title: "Kendaraan",
-    body: [
-      "KENDARAAN",
-      "- Body 6x2x12 di y=3, Cabin 5x2x6 di y=4.8, Windshield 4.5x1.8x0.3 transparency 0.5.",
-      "- 4 roda Cylinder size 1,2,2 (tanpa rotasi) di x=+-3, y=2, z=+-4.",
-      "- Lampu depan kuning 1x0.8x0.3.",
-      "- Kelompokkan dengan studio_group_parts."
-    ].join("\n")
-  },
-  obby: {
-    title: "Obby (parkour)",
-    body: [
-      "OBBY",
-      "- Start 12x1x12, platform 4-8 stud, lompat maksimal 8 stud datar / 3 stud naik.",
-      "- Kill brick Bright red + nama diawali Kill_ + skill obby_script.",
-      "- Checkpoint SpawnLocation tiap 8-10 platform.",
-      "- Finish Bright green + Script debounce."
     ].join("\n")
   },
   gui: {
@@ -218,16 +177,6 @@ Object.assign(SKILLS, {
 - Tidak boleh ada part melayang atau tumpang tindih di bidang yang sama (z-fighting).
 - Scene wajib punya SpawnLocation.
 - Akhiri dengan studio_review_scene, perbaiki, lalu studio_export_file (nama + deskripsi).` },
-  interior: { title: "Interior ruangan", body: String.raw`INTERIOR
-- Lantai Wood, tembok terang, plafon di y=14.
-- Meja: top 6x0.5x4 di y=3, 4 kaki 0.5x2.75x0.5. Kursi: dudukan y=2, sandaran tinggi 2.5.
-- Kasur 6x1.5x9 + bantal putih. Rak 6x8x1.5 dengan 3 papan.
-- Sisakan jalan min 4 stud. Lampu plafon Neon + PointLight #ffd9a0.` },
-  nature: { title: "Alam dan peta", body: String.raw`ALAM
-- Tanah Grass besar, jalur Sand yellow berkelok, air Glass Cyan transparency 0.4.
-- Batu: 3-5 Block Concrete dengan rotasi dan ukuran acak.
-- Pohon berkelompok 3-5, tinggi bervariasi, jarak tidak seragam.
-- Maks sekitar 1500 part supaya ringan di HP.` },
   leaderboard: { title: "Script: leaderstats + DataStore", body: String.raw`Script di ServerScriptService:
 local Players = game:GetService("Players")
 local store = game:GetService("DataStoreService"):GetDataStore("Coins_v1")
@@ -312,7 +261,6 @@ while hum.Health > 0 do
 end` }
 });
 SKILLS.gui.body += "\n- GUI buatan app (ScreenGui/Frame/TextLabel/TextButton dasar) ikut ter-export dan ter-publish. Untuk UI kompleks atau animasi tetap buat lewat LocalScript (Instance.new).";
-SKILLS.obby.body = SKILLS.obby.body.replace("atribut KillBrick=true + Script", "nama diawali Kill_ + skill obby_script");
 SKILLS.workflow.body += "\n8. Sebelum selesai cek skill quality. Simpan hasil dengan studio_export_file.";
 
 // ============================================================
@@ -367,21 +315,11 @@ Contoh pintu geser: part "Door", keys=[{"t":0,"pos":[0,5,0]},{"t":2,"pos":[8,5,0
 Rotasi: isi rot dalam derajat, mis. baling-baling [0,0,0] -> [0,180,0] -> [0,360,0].
 Hasilnya Script Anim_<part>; user bisa Anim Preview di app. Part harus anchored (default) agar tween mulus.
 Durasi 1-4 detik per segmen, easing Sine sudah otomatis.` },
-  pro: { title: "Cara kerja pro (baca pertama untuk build besar)", body: `1) studio_get_skill quality  2) rancang Model dan palet  3) bangun per Model dengan studio_create_model / macro  4) pakai studio_set_anchored untuk part fisika  5) remote lewat studio_create_remote  6) animasi lewat studio_create_animation  7) studio_review_scene lalu perbaiki  8) studio_export_file dengan nama dan deskripsi jelas.
+  pro: { title: "Cara kerja pro (baca pertama untuk build besar)", body: `1) studio_get_skill quality  2) rancang Model dan palet  3) bangun per Model dengan studio_create_model  4) pakai studio_set_anchored untuk part fisika  5) remote lewat studio_create_remote  6) animasi lewat studio_create_animation  7) studio_review_scene lalu perbaiki  8) studio_export_file dengan nama dan deskripsi jelas.
 Satu perintah user besar = pecah jadi 3-6 langkah, jelaskan singkat apa yang dibuat tiap langkah.` }
 });
 
 Object.assign(SKILLS, {
-  pro_designer: { title: "Pro designer: peta dan level yang enak dilihat", body: String.raw`PRINSIP DESAIN
-- Komposisi: 1 titik fokus (landmark besar), 3 lapis (depan: detail kecil, tengah: bangunan, belakang: siluet jauh). Jangan datar.
-- Palet: 60% warna dasar netral, 30% warna sekunder, 10% aksen terang (neon/kuning). Maks 4 warna per area.
-- Bentuk: variasikan tinggi bangunan, tambahkan atap miring (Wedge), tiang, bingkai 0.5 stud, list pinggir.
-- Material: campur 2-3 (Concrete, Wood, Metal, Neon). Lampu = Neon + PointLight.
-- Skala: karakter 5 stud. Pintu 6x8, jalan min 12 lebar, jarak antar-bangunan min 15.
-- Petunjuk jalur: pakai cahaya, warna aksen, dan garis jalan supaya pemain tahu arah.
-- Kekacauan terkontrol: batu/pohon/kotak acak boleh, tapi jaga ruang jalan bersih.
-- Ritme: selang-seling ruang sempit dan lapang; beri titik istirahat setiap 30-40 detik jalan.
-Selalu bangun per Model, nama jelas, lalu studio_review_scene.` },
   modern_ui: { title: "UI modern lewat LocalScript (untuk UI kompleks)", body: String.raw`UI kompleks dibuat dengan LocalScript di StarterPlayer. GUI dasar dari app (studio_create_gui) juga ikut ter-export.
 Gaya modern: sudut bulat (UICorner 12-16), garis tipis (UIStroke 1px transparan), gradasi halus, padding 12, font GothamBold judul / Gotham isi, kontras tinggi, animasi Tween 0.2 detik.
 Skala: pakai Scale + UIAspectRatioConstraint, bukan pixel tetap; sisakan safe area atas 40px untuk HP.
@@ -535,144 +473,14 @@ local function pop(part)
 end
 Ganti SoundId dengan ID audio milik/diizinkan untuk game. Jangan memakai aset yang tidak dipastikan ID-nya.` }
 });
-SKILLS.workflow.body += "\n10. Untuk hasil pro baca skill: pro, pro_designer, pro_script, modern_ui sesuai kebutuhan.";
+SKILLS.workflow.body += "\n10. Untuk hasil pro baca skill: pro, pro_script, modern_ui sesuai kebutuhan.";
 
 // ============================================================
-// TOOL MAKRO
+// HELPER ANGKA
 // ============================================================
 const f2 = (n) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : 0);
 const num = (v, d = 0) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) ? d : Number(v));
 const clampN = (v, lo, hi, d) => Math.min(hi, Math.max(lo, num(v, d)));
-function mk(name, shape, size, pos, color, o = {}) {
-  return {
-    name, shape,
-    size: size.map(f2).join(","),
-    position: pos.map(f2).join(","),
-    rotation: (o.rot || [0, 0, 0]).map(f2).join(","),
-    color: String(color || "Medium stone grey"),
-    transparency: o.tr || 0,
-    material: o.material || "Plastic",
-    anchored: true,
-    canCollide: o.canCollide !== false,
-    parent: "Workspace"
-  };
-}
-
-function buildHouse(a) {
-  const cx = num(a.x), cz = num(a.z);
-  const w = clampN(a.width, 12, 120, 32), d = clampN(a.depth, 12, 120, 28), h = clampN(a.height, 6, 40, 14);
-  const nm = String(a.name || "House");
-  const wall = a.wallColor || "White", roof = a.roofColor || "Bright red", floor = a.floorColor || "Medium stone grey";
-  const t = 1, y0 = 1, dw = 6, dh = Math.min(10, h - 2), wy = y0 + h / 2, zf = cz + d / 2 - t / 2;
-  const sideW = w / 2 - dw / 2;
-  const parts = [
-    mk(`${nm}_Floor`, "Block", [w, 1, d], [cx, 0.5, cz], floor),
-    mk(`${nm}_Wall_Back`, "Block", [w, h, t], [cx, wy, cz - d / 2 + t / 2], wall),
-    mk(`${nm}_Wall_Left`, "Block", [t, h, d], [cx - w / 2 + t / 2, wy, cz], wall),
-    mk(`${nm}_Wall_Right`, "Block", [t, h, d], [cx + w / 2 - t / 2, wy, cz], wall),
-    mk(`${nm}_Wall_FrontL`, "Block", [sideW, h, t], [cx - dw / 2 - sideW / 2, wy, zf], wall),
-    mk(`${nm}_Wall_FrontR`, "Block", [sideW, h, t], [cx + dw / 2 + sideW / 2, wy, zf], wall),
-    mk(`${nm}_Lintel`, "Block", [dw, h - dh, t], [cx, y0 + dh + (h - dh) / 2, zf], wall),
-    mk(`${nm}_Door`, "Block", [dw, dh, 0.3], [cx, y0 + dh / 2, zf], "Bright blue", { tr: 0.3, canCollide: false }),
-    mk(`${nm}_Roof`, "Block", [w + 4, 1.5, d + 4], [cx, y0 + h + 0.75, cz], roof),
-    mk(`${nm}_Window_L`, "Block", [0.3, 5, 6], [cx - w / 2 - 0.05, y0 + h * 0.55, cz], "Light blue", { tr: 0.5, material: "Glass", canCollide: false }),
-    mk(`${nm}_Window_R`, "Block", [0.3, 5, 6], [cx + w / 2 + 0.05, y0 + h * 0.55, cz], "Light blue", { tr: 0.5, material: "Glass", canCollide: false })
-  ];
-  if (a.spawn) parts.push(mk("SpawnLocation", "Block", [6, 1, 6], [cx, 1.5, cz + d / 2 + 6], "Medium stone grey"));
-  return parts;
-}
-
-function buildTree(a) {
-  const count = Math.round(clampN(a.count, 1, 20, 1)), spread = clampN(a.spread, 4, 200, 30);
-  const H = clampN(a.height, 4, 40, 8);
-  const nm = String(a.name || "Tree"), leaf = a.leafColor || "Bright green", trunk = a.trunkColor || "Reddish brown";
-  const parts = [];
-  for (let i = 0; i < count; i++) {
-    const ang = i * 2.399, r = count === 1 ? 0 : spread * Math.sqrt((i + 1) / count);
-    const x = num(a.x) + Math.cos(ang) * r, z = num(a.z) + Math.sin(ang) * r;
-    const k = 0.85 + ((i * 37) % 30) / 100;
-    const h = H * k;
-    parts.push(mk(`${nm}${i + 1}_Trunk`, "Cylinder", [h, 1.6, 1.6], [x, h / 2, z], trunk, { rot: [0, 0, 90] }));
-    parts.push(mk(`${nm}${i + 1}_Leaves1`, "Ball", [h * 0.9, h * 0.9, h * 0.9], [x, h + h * 0.2, z], leaf));
-    parts.push(mk(`${nm}${i + 1}_Leaves2`, "Ball", [h * 0.6, h * 0.6, h * 0.6], [x + h * 0.25, h + h * 0.05, z + h * 0.1], leaf));
-  }
-  return parts;
-}
-
-function buildStairs(a) {
-  const n = Math.round(clampN(a.steps, 2, 60, 10)), w = clampN(a.width, 2, 60, 6);
-  const sh = clampN(a.stepHeight, 0.3, 3, 1), sd = clampN(a.stepDepth, 0.5, 6, 2);
-  const dir = String(a.direction || "+z").toLowerCase();
-  const dv = { "+z": [0, 1], "-z": [0, -1], "+x": [1, 0], "-x": [-1, 0] }[dir] || [0, 1];
-  const nm = String(a.name || "Stairs"), col = a.color || "Medium stone grey", y0 = num(a.y);
-  const alongX = dv[0] !== 0;
-  const parts = [];
-  for (let i = 0; i < n; i++) {
-    const hh = a.solid === false ? sh : sh * (i + 1);
-    const cy = a.solid === false ? y0 + sh * i + sh / 2 : y0 + hh / 2;
-    const off = sd * i + sd / 2;
-    const x = num(a.x) + dv[0] * off, z = num(a.z) + dv[1] * off;
-    parts.push(mk(`${nm}_${i + 1}`, "Block", alongX ? [sd, hh, w] : [w, hh, sd], [x, cy, z], col));
-  }
-  return parts;
-}
-
-function buildFence(a) {
-  const x1 = num(a.fromX), z1 = num(a.fromZ), x2 = num(a.toX, x1 + 20), z2 = num(a.toZ, z1);
-  const dx = x2 - x1, dz = z2 - z1, len = Math.hypot(dx, dz);
-  if (len < 1) throw new Error("Pagar terlalu pendek (minimal 1 stud).");
-  const sp = clampN(a.postSpacing, 2, 12, 4), H = clampN(a.height, 2, 12, 4);
-  const nm = String(a.name || "Fence"), col = a.color || "Reddish brown";
-  const n = Math.min(200, Math.ceil(len / sp));
-  const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
-  const parts = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    parts.push(mk(`${nm}_Post${i + 1}`, "Block", [0.6, H, 0.6], [x1 + dx * t, H / 2, z1 + dz * t], col));
-  }
-  [0.35, 0.8].forEach((k, j) => {
-    parts.push(mk(`${nm}_Rail${j + 1}`, "Block", [0.3, 0.4, len], [x1 + dx / 2, H * k, z1 + dz / 2], col, { rot: [0, yaw, 0] }));
-  });
-  return parts;
-}
-
-function buildRoad(a) {
-  const x1 = num(a.fromX), z1 = num(a.fromZ), x2 = num(a.toX, x1 + 40), z2 = num(a.toZ, z1);
-  const dx = x2 - x1, dz = z2 - z1, len = Math.hypot(dx, dz);
-  if (len < 2) throw new Error("Jalan terlalu pendek (minimal 2 stud).");
-  const w = clampN(a.width, 4, 60, 12), nm = String(a.name || "Road");
-  const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
-  const parts = [mk(`${nm}_Asphalt`, "Block", [w, 0.4, len], [x1 + dx / 2, 0.2, z1 + dz / 2], "Black", { rot: [0, yaw, 0] })];
-  if (a.dashes !== false) {
-    const nd = Math.min(60, Math.floor(len / 8));
-    for (let i = 0; i < nd; i++) {
-      const t = (i + 0.5) / nd;
-      parts.push(mk(`${nm}_Dash${i + 1}`, "Block", [0.5, 0.1, 3], [x1 + dx * t, 0.45, z1 + dz * t], "New Yeller", { rot: [0, yaw, 0], canCollide: false }));
-    }
-  }
-  return parts;
-}
-
-function buildRoom(a) {
-  const x = num(a.x), z = num(a.z), w = clampN(a.width, 12, 100, 24), d = clampN(a.depth, 12, 100, 24), n = String(a.name || "Room");
-  const p = (s, size, pos, col) => mk(`${n}_${s}`, "Block", size, pos, col);
-  return [p("Floor", [w, 1, d], [x, 0.5, z], "Reddish brown"), p("Back", [w, 12, 1], [x, 7, z - d / 2], "Brick yellow"),
-    p("Left", [1, 12, d], [x - w / 2, 7, z], "Brick yellow"), p("Right", [1, 12, d], [x + w / 2, 7, z], "Brick yellow"),
-    p("TableTop", [6, 0.5, 4], [x, 4, z], "Dark orange"), p("TableLeg", [1, 2.75, 1], [x, 2.4, z], "Dark orange"),
-    p("Bed", [6, 2, 9], [x - w / 2 + 4, 2, z - d / 2 + 6], "Bright red"), p("Shelf", [6, 8, 1.5], [x + w / 4, 5, z - d / 2 + 1.5], "Reddish brown")];
-}
-function buildObby(a) {
-  const x = num(a.x), z = num(a.z), count = Math.round(clampN(a.count, 3, 60, 15)), cols = ["Bright blue", "Bright green", "Bright yellow"];
-  const parts = [mk("Obby_Start", "Block", [12, 1, 12], [x, 3, z], "Medium stone grey")];
-  for (let i = 1; i <= count; i++) {
-    const pos = [x + Math.sin(i * 0.9) * 6, 3 + i * 0.8, z - i * 10];
-    parts.push(mk(`Obby_Step${i}`, "Block", [6, 1, 6], pos, cols[i % 3]));
-    if (i % 4 === 0) parts.push(mk(`Kill_${i}`, "Block", [6, 0.4, 1], [pos[0], pos[1] + 0.7, pos[2]], "Bright red"));
-  }
-  return parts;
-}
-const MACROS = { studio_build_room: buildRoom, studio_build_obby: buildObby, studio_build_house: buildHouse, studio_build_tree: buildTree, studio_build_stairs: buildStairs, studio_build_fence: buildFence, studio_build_road: buildRoad };
-
 // ============================================================
 // REVIEW SCENE
 // ============================================================
@@ -817,13 +625,8 @@ function loftTris(rings, detail = 2, closeCap = true, closedLoop = false) {
     }
   }
   if (closeCap && !closedLoop) {
-    for (const [ring, flip] of [[S[0], true], [S[S.length - 1], false]]) {
-      const centroid = [0, 1, 2].map((k) => ring.reduce((x, p) => x + p[k], 0) / n);
-      for (let i = 0; i < n; i++) {
-        const j = (i + 1) % n;
-        tris.push(flip ? [centroid, ring[j], ring[i]] : [centroid, ring[i], ring[j]]);
-      }
-    }
+    for (const [ring, flip] of [[S[0], true], [S[S.length - 1], false]])
+      for (const [i, j, k] of earClip(ring)) tris.push(flip ? [ring[i], ring[k], ring[j]] : [ring[i], ring[j], ring[k]]);
   }
   return tris;
 }
@@ -861,7 +664,9 @@ function loftMesh(a) {
   const closedLoop = a.closedLoop === true;
 
   let tris = loftTris(R, detail, closeCap, closedLoop);
-  tris = cullDegenerate(tris);
+  tris = cullDegenerate(tris, 1e-20);
+  if (a.deform) tris = deform(tris, a.deform);
+  if (a.place) tris = tris.map((tri) => tri.map(a.place));
   tris = orientOutward(tris);
 
   const { center, size } = computeBBox(tris);
@@ -932,7 +737,7 @@ function buildGlb(list, creaseDeg = 45) {
     }
     const normals = P.map((p, i) => {
       const own = unit(face[Math.floor(i / 3)]);
-      return unit(near.get(weldKey(p, 1e2)).filter((n) => dot(unit(n), own) >= limit).reduce(vadd, [0, 0, 0]));
+      return unit(near.get(weldKey(p, 1e2)).filter((n) => dot(unit(n), own) >= (part.crease === undefined ? limit : Math.cos(part.crease * Math.PI / 180))).reduce(vadd, [0, 0, 0]));
     });
     // UV proyeksi kotak, 4 stud per ubin
     const uvs = P.map((p, i) => {
@@ -962,28 +767,135 @@ function buildGlb(list, creaseDeg = 45) {
   ]);
 }
 
-// parts[] + repeat (keliling sumbu Y) + mirrorX jadi daftar mesh siap ekspor
+function earClip(ring) {
+  const n = [0, 0, 0];
+  ring.forEach((p, i) => {
+    const q = ring[(i + 1) % ring.length];
+    n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+    n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+    n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+  });
+  const m = n.map(Math.abs), k = m.indexOf(Math.max(...m));
+  const u = (k + 1) % 3, v = (k + 2) % 3, s = n[k] < 0 ? -1 : 1;
+  const area = (a, b, c) => s * ((b[u] - a[u]) * (c[v] - a[v]) - (b[v] - a[v]) * (c[u] - a[u]));
+  const left = ring.map((_, i) => i), out = [];
+  while (left.length > 3) {
+    let cut = left.findIndex((i, x) => {
+      const h = left[(x + left.length - 1) % left.length], j = left[(x + 1) % left.length];
+      const A = ring[h], B = ring[i], C = ring[j];
+      if (area(A, B, C) <= 1e-9) return false;
+      return !left.some((t) => t !== h && t !== i && t !== j &&
+        area(A, B, ring[t]) >= 0 && area(B, C, ring[t]) >= 0 && area(C, A, ring[t]) >= 0);
+    });
+    if (cut < 0) cut = 0;
+    out.push([left[(cut + left.length - 1) % left.length], left[cut], left[(cut + 1) % left.length]]);
+    left.splice(cut, 1);
+  }
+  out.push(left);
+  return out;
+}
+function inset(poly, d) {
+  const area = poly.reduce((s, p, i) => { const q = poly[(i + 1) % poly.length]; return s + p[0] * q[1] - q[0] * p[1]; }, 0);
+  const s = area < 0 ? -1 : 1;
+  const normal = (a, b) => { const x = b[0] - a[0], y = b[1] - a[1], L = Math.hypot(x, y) || 1; return [-y / L * s, x / L * s]; };
+  return poly.map((p, i) => {
+    const a = normal(poly[(i + poly.length - 1) % poly.length], p), b = normal(p, poly[(i + 1) % poly.length]);
+    const k = d / Math.max(0.35, 1 + a[0] * b[0] + a[1] * b[1]);
+    return [p[0] + (a[0] + b[0]) * k, p[1] + (a[1] + b[1]) * k];
+  });
+}
+
+function proRings(a) {
+  const o = Array.isArray(a.position) && a.position.length === 3 ? a.position.map(Number) : [0, 0, 0];
+  const poly = a.polygon;
+  const bevel = Math.max(0, Number(a.bevel) || 0);
+  const needPoly = a.kind === "blade" || (a.kind === "extrude" && bevel);
+  if (needPoly && !(Array.isArray(poly) && poly.length >= 3 && poly.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))))
+    throw new Error("polygon: minimal 3 titik [a,b].");
+  if (a.kind === "blade") { // polygon [[x,y]], depth = tebal, bevel = lebar mata tajam
+    const half = (Number(a.depth) || 0.3) / 2, inner = inset(poly, bevel || 0.15);
+    return [[inner, -half], [poly, 0], [inner, half]].map(([pts, z]) => pts.map(([x, y]) => vadd(o, [x, y, z])));
+  }
+  if (a.kind === "extrude" && bevel) { // polygon [[x,z]], tepi dipingul
+    const h = Math.max(0.05, Number(a.height) || 4), b = Math.min(bevel, h / 3), inner = inset(poly, b);
+    return [[inner, 0], [poly, b], [poly, h - b], [inner, h]].map(([pts, y]) => pts.map(([x, z]) => vadd(o, [x, y, z])));
+  }
+  if (a.kind === "helix") { // radius, height, turns, tubeRadius
+    const turns = Math.min(8, Math.max(0.25, Number(a.turns) || 3));
+    const r = Math.max(0.05, Number(a.radius) || 1), h = Number(a.height) || 3;
+    const steps = Math.min(96, Math.ceil(turns * 12));
+    const path = Array.from({ length: steps + 1 }, (_, i) => {
+      const t = i / steps, q = t * turns * Math.PI * 2;
+      return [Math.cos(q) * r, h * t, Math.sin(q) * r];
+    });
+    const tube = Math.max(0.05, Number(a.tubeRadius) || 0.1);
+    return shapeRings({ kind: "tube", path, radius: tube, sides: a.sides || 8, position: o });
+  }
+  return shapeRings(a);
+}
+
+// rotation [x,y,z] derajat di sekitar position
+function spin(spec) {
+  if (!Array.isArray(spec.rotation)) return (p) => p;
+  const o = Array.isArray(spec.position) ? spec.position.map(Number) : [0, 0, 0], m = meshMat(spec.rotation.map(Number));
+  return (p) => { const d = vsub(p, o); return vadd(o, m.map((row) => dot(row, d))); };
+}
+
+// deform: { scale:[x,y,z], taper, twist, bend } sepanjang sumbu Y bagian itu
+function deform(tris, d) {
+  for (let n = 0; n < 3 && tris.length * 4 <= 1200; n++) { // pecah segitiga supaya lengkungan halus
+    tris = tris.flatMap(([a, b, c]) => {
+      const ab = lerp3(a, b, 0.5), bc = lerp3(b, c, 0.5), ca = lerp3(c, a, 0.5);
+      return [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]];
+    });
+  }
+  const { lo, hi, center } = computeBBox(tris);
+  const H = Math.max(1e-6, hi[1] - lo[1]), rad = Math.PI / 180;
+  const sc = vec(d.scale, [1, 1, 1]), taper = Math.max(0.01, num(d.taper, 1));
+  const twist = num(d.twist, 0) * rad, bend = num(d.bend, 0) * rad;
+  const move = (p) => {
+    const t = (p[1] - lo[1]) / H, k = 1 + (taper - 1) * t, c = Math.cos(twist * t), sn = Math.sin(twist * t);
+    const x0 = (p[0] - center[0]) * sc[0] * k, z0 = (p[2] - center[2]) * sc[2] * k;
+    let x = x0 * c - z0 * sn, y = (p[1] - lo[1]) * sc[1];
+    const z = x0 * sn + z0 * c;
+    if (Math.abs(bend) > 1e-4) {
+      const R = (H * sc[1]) / bend, q = bend * t;
+      [x, y] = [R - (R - x) * Math.cos(q), (R - x) * Math.sin(q)];
+    }
+    return [center[0] + x, lo[1] + y, center[2] + z];
+  };
+  return tris.map((tri) => tri.map(move));
+}
+
+// parts[] + array + repeat (keliling sumbu Y) + mirrorX jadi daftar mesh siap ekspor
 function buildModel(a) {
   const specs = Array.isArray(a.parts) && a.parts.length ? a.parts : [a];
   const out = [];
-  specs.forEach((spec, i) => {
-    const rings = spec.kind ? shapeRings(spec) : spec.rings;
+  specs.forEach((spec) => {
+    const rings = spec.kind ? proRings(spec) : spec.rings;
+    const turn = spin(spec);
     const repeat = Math.round(Math.min(16, Math.max(1, Number(spec.repeat) || 1)));
-    for (let r = 0; r < repeat; r++) {
-      for (const mirror of spec.mirrorX ? [1, -1] : [1]) {
-        if (out.length >= 40) throw new Error("Maksimal 40 MeshPart per model.");
-        const t = (r / repeat) * Math.PI * 2, c = Math.cos(t), sn = Math.sin(t);
-        const moved = rings?.map((ring) => ring.map((p) => {
-          if (r === 0 && mirror === 1) return p;
-          const x = p[0] * mirror;
-          return [x * c + p[2] * sn, p[1], -x * sn + p[2] * c];
-        }));
-        out.push(loftMesh({
-          ...spec, rings: moved,
-          name: `${spec.name || a.name || "Mesh"}_${out.length + 1}`,
-          closedLoop: spec.kind === "torus" || spec.closedLoop,
-          detail: spec.detail ?? (spec.kind ? 1 : 3)
-        }));
+    const count = Math.round(Math.min(20, Math.max(1, Number(spec.array?.count) || 1)));
+    const step = vec(spec.array?.offset, [0, 0, 0]);
+    for (let n = 0; n < count; n++) {
+      for (let r = 0; r < repeat; r++) {
+        for (const mirror of spec.mirrorX ? [1, -1] : [1]) {
+          if (out.length >= 40) throw new Error("Maksimal 40 MeshPart per model.");
+          const t = (r / repeat) * Math.PI * 2, c = Math.cos(t), sn = Math.sin(t);
+          const place = (p) => {
+            const q = vadd(turn(p), vmul(step, n)), x = q[0] * mirror;
+            return [x * c + q[2] * sn, q[1], -x * sn + q[2] * c];
+          };
+          out.push({
+            crease: spec.creaseAngle ?? (["blade", "extrude", "roundedbox"].includes(spec.kind) ? 25 : undefined),
+            ...loftMesh({
+              ...spec, rings, place,
+              name: `${spec.name || a.name || "Mesh"}_${out.length + 1}`,
+              closedLoop: spec.kind === "torus" || spec.closedLoop,
+              detail: spec.detail ?? (spec.kind ? 1 : 3)
+            })
+          });
+        }
       }
     }
   });
@@ -1044,7 +956,8 @@ async function uploadMeshPart(a, sess) {
     `for _, d in data do`,
     `  local m = model:FindFirstChild(d[1], true)`,
     `  if m and m:IsA("MeshPart") then`,
-    `    m.Size, m.CFrame, m.Color, m.Material = d[2], CFrame.new(d[3]), BrickColor.new(d[4]).Color, Enum.Material[d[5]]`,
+    `    m.Size, m.CFrame, m.Material = d[2], CFrame.new(d[3]), Enum.Material[d[5]]`,
+    `    m.Color = string.sub(d[4], 1, 1) == "#" and Color3.fromHex(d[4]) or BrickColor.new(d[4]).Color`,
     `    m.Transparency, m.Anchored = d[6], true`,
     `  else warn("Tidak ketemu: " .. d[1]) end`,
     `end`,
@@ -1328,6 +1241,58 @@ async function meshInfo(a, sess) {
   };
 }
 
+// ===== MESH -> MeshPart lewat Luau (EditableMesh) =====
+function meshLuauCode(scene, { name, upload = false } = {}) {
+  const list = (scene.parts || []).filter((p) => p.mesh?.v && (!name || p.name === name));
+  if (!list.length) throw new Error("Tidak ada mesh di scene.");
+  const r3 = (x) => Math.round(Number(x) * 1000) / 1000;
+  const lua = (s) => '"' + String(s).replace(/[\\"]/g, "\\$&").replace(/[\r\n]+/g, " ") + '"';
+  const rows = list.map((p) => {
+    const v = p.mesh.v.map((x, i) => r3(x * p.size[i % 3]));
+    return `{n=${lua(p.name)},p={${p.pos.map(r3)}},r={${(p.rot || [0, 0, 0]).map(r3)}},` +
+      `cc=${p.canCollide !== false},c=${lua(p.color)},m=${lua(p.material)},t=${Number(p.tr) || 0},s=${p.mesh.smooth !== false},v={${v}}}`;
+  });
+  return `local AS = game:GetService("AssetService")
+local UPLOAD = ${upload === true}
+local data = {
+${rows.join(",\n")}
+}
+for _, d in data do
+  local em = AS:CreateEditableMesh()
+  local ids, mn, mx = {}, Vector3.one * math.huge, -Vector3.one * math.huge
+  local function vertex(i)
+    local p = Vector3.new(d.v[i], d.v[i + 1], d.v[i + 2])
+    mn, mx = mn:Min(p), mx:Max(p)
+    if not d.s then return em:AddVertex(p) end
+    local key = tostring(p)
+    ids[key] = ids[key] or em:AddVertex(p)
+    return ids[key]
+  end
+  for i = 1, #d.v, 9 do
+    local a, b, c = vertex(i), vertex(i + 3), vertex(i + 6)
+    if a ~= b and b ~= c and a ~= c then em:AddTriangle(a, b, c) end
+  end
+  local content = Content.fromObject(em)
+  if UPLOAD then
+    local ok, result, id = pcall(AS.CreateAssetAsync, AS, em, Enum.AssetType.Mesh, { Name = d.n })
+    if ok and result == Enum.CreateAssetResult.Success then
+      content = Content.fromAssetId(id)
+    else
+      warn("Upload gagal, mesh sementara:", d.n, result)
+    end
+  end
+  local part = AS:CreateMeshPartAsync(content)
+  part.Name, part.Transparency, part.Anchored = d.n, d.t, true
+  part.CanCollide = d.cc
+  part.Color = BrickColor.new(d.c).Color
+  pcall(function() part.Material = Enum.Material[d.m] end)
+  part.CFrame = CFrame.new(d.p[1], d.p[2], d.p[3])
+    * CFrame.Angles(math.rad(d.r[1]), math.rad(d.r[2]), math.rad(d.r[3]))
+    * CFrame.new((mn + mx) / 2)
+  part.Parent = workspace
+end`;
+}
+
 // ============================================================
 // TOOL LIST
 // ============================================================
@@ -1367,15 +1332,14 @@ function toolList() {
     parent: { type: "string" }
   };
   const ns = (props, req) => ({ type: "object", properties: props, ...(req ? { required: req } : {}) });
-  const xz = { x: { type: "number" }, z: { type: "number" } };
   return [
     { name: "studio_create_mesh", description: "Buat mesh halus (bodi mobil, pesawat, kapal, batu, atap lengkung) dari penampang. rings = 2+ penampang berurutan sepanjang benda; tiap ring = titik [x,y,z] koordinat dunia, jumlah dan urutan titiknya sama, mengelilingi bentuk. detail 1-6 menghaluskan antar-ring (Catmull-Rom). closedLoop=true untuk bentuk cincin. Total semua mesh di scene maks 1500 segitiga.", inputSchema: ns({ name: { type: "string" }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" }, smooth: { type: "boolean" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }, ["name", "rings"]) },
-    { name: "studio_create_shape", description: "Buat mesh tanpa hitung ring. kind=revolve (profile [[radius,y]]), tube (path [[x,y,z]], radius, endRadius), extrude (polygon [[x,z]] cembung, height, taper, twist). sides 3-32. position = titik asal. Maks 1500 segitiga total.", inputSchema: ns({ name: { type: "string" }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox"] }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" } }, ["name", "kind"]) },
-    { name: "studio_upload_meshpart", description: "Buat MeshPart ASLI (permukaan halus) dan upload ke akun Roblox user. Model multi-bagian: parts=[{name, kind|rings, color, material, position, repeat (putar keliling sumbu Y), mirrorX}]. kind: revolve/tube/extrude/sphere/rock/torus/roundedbox. creatorId cukup sekali. API key perlu izin asset read+write. Hasil: assetId dan kode command bar. Maks 20000 segitiga.", inputSchema: ns({ name: { type: "string" }, creatorId: { type: "string" }, isGroup: { type: "boolean" }, operationId: { type: "string" }, parts: { type: "array", items: { type: "object" } }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox"] }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, creaseAngle: { type: "number" }, color: { type: "string" }, material: { type: "string" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }) },
+    { name: "studio_create_shape", description: "Buat mesh tanpa hitung ring. kind=revolve (profile [[radius,y]]), tube (path [[x,y,z]], radius, endRadius), extrude (polygon [[x,z]], height, bevel, taper, twist), blade (polygon [[x,y]], depth, bevel), helix (radius, height, turns, tubeRadius). deform {scale, taper, twist, bend}, rotation [x,y,z]. sides 3-32. position = titik asal. Maks 1500 segitiga total.", inputSchema: ns({ name: { type: "string" }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox", "blade", "helix"] }, turns: { type: "number" }, rotation: { type: "array", items: { type: "number" } }, deform: { type: "object" }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, color: { type: "string" }, material: { type: "string" }, transparency: { type: "number" } }, ["name", "kind"]) },
+    { name: "studio_upload_meshpart", description: "Buat MeshPart ASLI (permukaan halus) dan upload ke akun Roblox user. Model multi-bagian: parts=[{name, kind|rings, color, material, position, repeat (putar keliling sumbu Y), mirrorX}]. kind: revolve (profile [[r,y]]), tube (path, radius, endRadius), extrude (polygon [[x,z]], height, bevel), blade (polygon [[x,y]], depth=tebal, bevel=lebar mata), helix (radius, height, turns, tubeRadius), sphere, rock, torus, roundedbox. Tiap part boleh rotation [x,y,z] derajat, creaseAngle, deform {scale:[x,y,z], taper, twist, bend} (derajat, sepanjang Y), dan array {count, offset:[x,y,z]}. creatorId cukup sekali. API key perlu izin asset read+write. Hasil: assetId dan kode command bar. Maks 20000 segitiga.", inputSchema: ns({ name: { type: "string" }, creatorId: { type: "string" }, isGroup: { type: "boolean" }, operationId: { type: "string" }, parts: { type: "array", items: { type: "object" } }, rings: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } }, kind: { type: "string", enum: ["revolve", "tube", "extrude", "sphere", "rock", "torus", "roundedbox", "blade", "helix"] }, turns: { type: "number" }, rotation: { type: "array", items: { type: "number" } }, deform: { type: "object" }, width: { type: "number" }, depth: { type: "number" }, bevel: { type: "number" }, noise: { type: "number" }, seed: { type: "number" }, tubeRadius: { type: "number" }, profile: { type: "array", items: { type: "array", items: { type: "number" } } }, path: { type: "array", items: { type: "array", items: { type: "number" } } }, polygon: { type: "array", items: { type: "array", items: { type: "number" } } }, position: { type: "array", items: { type: "number" } }, sides: { type: "number" }, radius: { type: "number" }, endRadius: { type: "number" }, height: { type: "number" }, taper: { type: "number" }, twist: { type: "number" }, detail: { type: "number" }, creaseAngle: { type: "number" }, color: { type: "string" }, material: { type: "string" }, closeCap: { type: "boolean" }, closedLoop: { type: "boolean" } }) },
     { name: "studio_mesh_edit", description: "Edit mesh tanpa regenerasi: scale (sx,sy,sz), rotateY (deg), flattenY (k), subdivide (factor 1-3), translate (offset x,y,z).", inputSchema: ns({ name: { type: "string" }, op: { type: "string", enum: ["scale", "rotateY", "flattenY", "subdivide", "translate"] }, sx: { type: "number" }, sy: { type: "number" }, sz: { type: "number" }, deg: { type: "number" }, k: { type: "number" }, factor: { type: "number" }, offset: { type: "string" } }, ["name", "op"]) },
     { name: "studio_mesh_info", description: "Statistik mesh: jumlah segitiga, bbox, material.", inputSchema: ns({ name: { type: "string" } }, ["name"]) },
+    { name: "studio_mesh_luau", description: "Kode Luau untuk Command Bar yang membuat mesh di scene jadi MeshPart. upload=true supaya permanen.", inputSchema: ns({ name: { type: "string" }, upload: { type: "boolean" } }) },
     { name: "studio_get_skill", description: "BACA DULU sebelum membangun. Tanpa name = daftar skill. Baca juga skill quality; untuk script: leaderboard, obby_script, sprint_ui, monster.", inputSchema: ns({ name: { type: "string" } }) },
-    { name: "studio_builder_prompt", description: "Panduan singkat.", inputSchema: ns({ template: { type: "string" } }) },
     { name: "get_universe", description: "Info universe Roblox.", inputSchema: ns({ universe_id: { type: "string" } }, ["universe_id"]) },
     { name: "get_place", description: "Info place Roblox.", inputSchema: ns({ universe_id: { type: "string" }, place_id: { type: "string" } }, ["universe_id", "place_id"]) },
     { name: "datastore_get", description: "Baca Standard DataStore.", inputSchema: ns({ universe_id: { type: "string" }, datastore: { type: "string" }, key: { type: "string" }, scope: { type: "string" } }, ["universe_id", "datastore", "key"]) },
@@ -1383,13 +1347,6 @@ function toolList() {
     { name: "run_luau", description: "Luau headless lewat Open Cloud.", inputSchema: ns({ universe_id: { type: "string" }, place_id: { type: "string" }, script: { type: "string" } }, ["universe_id", "place_id", "script"]) },
     { name: "get_luau_task", description: "Cek run_luau yang belum selesai.", inputSchema: ns({ task_path: { type: "string" } }, ["task_path"]) },
     { name: "studio_status", description: "Cek apakah app terhubung.", inputSchema: ns({}) },
-    { name: "studio_build_room", description: "Ruangan berperabot (meja, kasur, rak).", inputSchema: ns({ ...xz, width: { type: "number" }, depth: { type: "number" }, name: { type: "string" } }) },
-    { name: "studio_build_obby", description: "Obby lengkap dengan rintangan Kill_ (pasang script dari skill obby_script).", inputSchema: ns({ ...xz, count: { type: "number" } }) },
-    { name: "studio_build_house", description: "Rumah lengkap.", inputSchema: ns({ ...xz, width: { type: "number" }, depth: { type: "number" }, height: { type: "number" }, wallColor: { type: "string" }, roofColor: { type: "string" }, floorColor: { type: "string" }, name: { type: "string" }, spawn: { type: "boolean" } }) },
-    { name: "studio_build_tree", description: "Pohon.", inputSchema: ns({ ...xz, height: { type: "number" }, count: { type: "number" }, spread: { type: "number" }, leafColor: { type: "string" }, trunkColor: { type: "string" }, name: { type: "string" } }) },
-    { name: "studio_build_stairs", description: "Tangga.", inputSchema: ns({ ...xz, y: { type: "number" }, steps: { type: "number" }, width: { type: "number" }, stepHeight: { type: "number" }, stepDepth: { type: "number" }, direction: { type: "string", enum: ["+z", "-z", "+x", "-x"] }, solid: { type: "boolean" }, color: { type: "string" }, name: { type: "string" } }) },
-    { name: "studio_build_fence", description: "Pagar lurus.", inputSchema: ns({ fromX: { type: "number" }, fromZ: { type: "number" }, toX: { type: "number" }, toZ: { type: "number" }, postSpacing: { type: "number" }, height: { type: "number" }, color: { type: "string" }, name: { type: "string" } }, ["fromX", "fromZ", "toX", "toZ"]) },
-    { name: "studio_build_road", description: "Jalan aspal lurus.", inputSchema: ns({ fromX: { type: "number" }, fromZ: { type: "number" }, toX: { type: "number" }, toZ: { type: "number" }, width: { type: "number" }, dashes: { type: "boolean" }, name: { type: "string" } }, ["fromX", "fromZ", "toX", "toZ"]) },
     { name: "studio_review_scene", description: "Review scene.", inputSchema: ns({}) },
     { name: "studio_create_part", description: "Buat satu Part.", inputSchema: ns(partProps) },
     { name: "studio_batch_parts", description: "Buat banyak Part (maks 500).", inputSchema: ns({ parts: { type: "array", items: { type: "object", properties: partProps } } }, ["parts"]) },
@@ -1602,7 +1559,7 @@ const BRICK = {
   "Gold": "#d4a017", "Deep blue": "#002060", "Navy blue": "#1b2a4a", "Silver": "#c0c0c0", "Maroon": "#800000",
   "Earth green": "#3a7d44", "Sand yellow": "#d8c48a", "Pastel yellow": "#fff59d", "Pastel blue": "#a3d5ff"
 };
-const MAT_ID = { Plastic: 256, SmoothPlastic: 272, Neon: 288, Wood: 512, Concrete: 816, Metal: 1088, Grass: 1280, Ice: 1536, Glass: 1568, ForceField: 1584 };
+const MAT_ID = { Plastic: 256, SmoothPlastic: 272, Neon: 288, Wood: 512, Concrete: 816, Metal: 1088, Grass: 1280, Ice: 1536, Glass: 1568, ForceField: 1584, Fabric: 1312, WoodPlanks: 528, Slate: 800, Granite: 832, Brick: 848, Cobblestone: 880, Marble: 784, CorrodedMetal: 1040, DiamondPlate: 1056, Foil: 1072, Sand: 1296 };
 const BAD_XML = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
 const escapeXml = (s) => String(s).replace(BAD_XML, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const fx = (v) => { let x = Number(v); if (!Number.isFinite(x)) x = 0; x = Math.round(x * 1e5) / 1e5; if (Object.is(x, -0)) x = 0; return x.toFixed(5).replace(/\.?0+$/, ""); };
@@ -1626,8 +1583,11 @@ function scriptTarget(s) {
 function sceneToRbxlx(scene) {
   let n = 0;
   const ref = () => `RBX${n++}`;
-  const parts = convert(scene).parts;
-  const scripts = Array.isArray(scene.scripts) ? scene.scripts : [];
+  // mesh TIDAK jadi WedgePart: dibangun ulang pakai EditableMesh oleh LocalScript saat game jalan
+  const parts = (scene.parts || []).filter((p) => !p.mesh?.v);
+  const scripts = Array.isArray(scene.scripts) ? [...scene.scripts] : [];
+  if ((scene.parts || []).some((p) => p.mesh?.v))
+    scripts.push({ name: "RoStudioMeshes", type: "LocalScript", parent: "StarterPlayerScripts", source: meshLuauCode(scene) });
   const remotes = Array.isArray(scene.remotes) ? scene.remotes : [];
   const guis = Array.isArray(scene.guis) ? scene.guis : [];
 
@@ -1635,7 +1595,7 @@ function sceneToRbxlx(scene) {
     const sz = vec(p.size, [4, 1, 2]), pos = vec(p.pos ?? p.position, [0, 5, 0]);
     const rot = vec(p.rot ?? p.rotation, [0, 0, 0]).map((x) => (x * Math.PI) / 180);
     const m = rotMat(rot[0], rot[1], rot[2]);
-    const hex = BRICK[p.color] || "#a3a2a5";
+    const hex = /^#[0-9a-f]{6}$/i.test(p.color) ? p.color : BRICK[p.color] || "#a3a2a5";
     const rgb = ((0xff000000 | (parseInt(hex.slice(1, 3), 16) << 16) | (parseInt(hex.slice(3, 5), 16) << 8) | parseInt(hex.slice(5, 7), 16)) >>> 0);
     const cls = p.cls === "SpawnLocation" ? "SpawnLocation" : p.shape === "Wedge" ? "WedgePart" : "Part";
     const shapeTok = cls === "Part" && (p.shape === "Ball" || p.shape === "Cylinder") ? `<token name="shape">${p.shape === "Ball" ? 0 : 2}</token>` : "";
@@ -1799,30 +1759,22 @@ async function executeTool(name, a, sess) {
     const r = await enqueueWait(sess, spec.action, spec.args(a), spec.wait);
     return spec.raw && r.status === "success" ? r.result : r;
   }
-  if (MACROS[name]) {
-    await bridgeGuard(sess);
-    const parts = MACROS[name](a);
-    const r = await enqueueWait(sess, "batch", { parts: parts.map(normPart) }, B);
-    return { ...r, parts: parts.length, ringkasan: `${name} membuat ${parts.length} part.` };
-  }
-
   switch (name) {
     case "studio_create_mesh": return await createMesh(a, sess);
-    case "studio_create_shape": return await createMesh({ ...a, detail: a.detail ?? 1, rings: shapeRings(a), closedLoop: a.kind === "torus" }, sess);
+    case "studio_create_shape": return await createMesh({ ...a, detail: a.detail ?? 1, rings: proRings(a), place: spin(a), closedLoop: a.kind === "torus" }, sess);
     case "studio_upload_meshpart": return await uploadMeshPart(a, sess);
     case "studio_mesh_edit": return await editMesh(a, sess);
     case "studio_mesh_info": return await meshInfo(a, sess);
+    case "studio_mesh_luau": {
+      await bridgeGuard(sess);
+      return meshLuauCode(await fetchScene(sess), { name: a.name, upload: a.upload === true });
+    }
     case "studio_get_skill": {
       const k = String(a.name || "").toLowerCase().trim();
       if (!k) return { skills: Object.entries(SKILLS).map(([n, v]) => ({ name: n, title: v.title })), petunjuk: "Panggil studio_get_skill dengan name." };
       const sk = SKILLS[k];
       if (!sk) throw new Error(`Skill tidak ada: ${k}. Pilihan: ${Object.keys(SKILLS).join(", ")}`);
       return sk.body;
-    }
-    case "studio_builder_prompt": {
-      const map = { house: "house", city: "city", car: "vehicle", vehicle: "vehicle", tree: "house", bridge: "obby", tower: "obby", platformer: "obby", lasertag: "obby" };
-      const k = map[String(a.template || "").toLowerCase()];
-      return [SKILLS.conventions.body, SKILLS.workflow.body, k ? SKILLS[k].body : ""].filter(Boolean).join("\n\n");
     }
     case "get_universe": return await robloxWithKey(await getApiKey(sess), `/cloud/v2/universes/${enc(uid)}`);
     case "get_place": {
@@ -1946,7 +1898,7 @@ async function mcp(req, pathToken = "") {
     protocolVersion: PROTOCOL,
     capabilities: { tools: {}, prompts: {} },
     serverInfo: { name: "rostudio-netlify", version: VERSION },
-    instructions: "Sebelum membangun, panggil studio_get_skill (mulai dari conventions dan workflow). Pakai tool studio_build_* untuk rumah, pohon, tangga, pagar, jalan; lalu studio_review_scene. Untuk simpan versi: studio_save_version → studio_list_saved → studio_publish_saved."
+    instructions: "Sebelum membangun, panggil studio_get_skill (mulai dari conventions dan workflow). Rancang sendiri setiap bangunan dan benda sesuai permintaan, jangan pakai bentuk baku; lalu studio_review_scene. Untuk simpan versi: studio_save_version → studio_list_saved → studio_publish_saved."
   });
   if (String(rpc.method || "").startsWith("notifications/")) return new Response(null, { status: 202, headers: cors() });
   if (rpc.method === "ping") return result({});
