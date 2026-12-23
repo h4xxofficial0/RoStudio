@@ -29,25 +29,144 @@ local function report(command, ok, result)
     request("/bridge/result", "POST", { deviceId = deviceId, pairToken = pairToken, commandId = command.id, ok = ok, result = tostring(result) })
 end
 
-local function execute(command)
-    if command.action == "create_part" then
-        local a = command.args or {}
-        local function vec(s)
-            local x,y,z = string.match(s or "", "([^,]+),([^,]+),([^,]+)")
-            return Vector3.new(tonumber(x) or 4, tonumber(y) or 1, tonumber(z) or 4)
-        end
-        local part = Instance.new("Part")
-        part.Name = a.name or "RoStudioPart"
-        part.Size = vec(a.size or "4,1,4")
-        part.Position = vec(a.position or "0,5,0")
-        part.Anchored = true
-        pcall(function() part.BrickColor = BrickColor.new(a.color or "Bright blue") end)
-        ChangeHistoryService:SetWaypoint("Before RoStudio create part")
-        part.Parent = workspace
-        ChangeHistoryService:SetWaypoint("RoStudio create part")
-        return "Part dibuat: " .. part:GetFullName()
+local AssetService = game:GetService("AssetService")
+
+local function folder()
+    local f = workspace:FindFirstChild("RoStudio")
+    if not f then f = Instance.new("Folder"); f.Name = "RoStudio"; f.Parent = workspace end
+    return f
+end
+
+local function vec(v, d)
+    if type(v) == "string" then v = string.split(v, ",") end
+    v = v or d
+    return Vector3.new(tonumber(v[1]) or d[1], tonumber(v[2]) or d[2], tonumber(v[3]) or d[3])
+end
+
+local function buildMesh(p, size)
+    local em = AssetService:CreateEditableMesh()
+    local v, ids = p.mesh.v, {}
+    local mn, mx = Vector3.one * math.huge, -Vector3.one * math.huge
+    local function vertex(i)
+        local pos = Vector3.new(v[i], v[i + 1], v[i + 2]) * size
+        mn, mx = mn:Min(pos), mx:Max(pos)
+        if p.mesh.smooth == false then return em:AddVertex(pos) end
+        local key = tostring(pos)
+        ids[key] = ids[key] or em:AddVertex(pos)
+        return ids[key]
     end
-    error("Action tidak didukung: " .. tostring(command.action))
+    for i = 1, #v, 9 do
+        local a, b, c = vertex(i), vertex(i + 3), vertex(i + 6)
+        if a ~= b and b ~= c and a ~= c then em:AddTriangle(a, b, c) end
+    end
+    return AssetService:CreateMeshPartAsync(Content.fromObject(em)), (mn + mx) / 2
+end
+
+local function makePart(p, parent)
+    local size = vec(p.size, {4, 1, 2})
+    local rot = vec(p.rot or p.rotation, {0, 0, 0})
+    local cf = CFrame.new(vec(p.pos or p.position, {0, 5, 0}))
+        * CFrame.Angles(math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z))
+    local part, mid = nil, Vector3.zero
+    if p.mesh then
+        part, mid = buildMesh(p, size)
+        local data = Instance.new("StringValue")
+        data.Name = "RoStudioMesh"
+        data.Value = game:GetService("HttpService"):JSONEncode(p.mesh)
+        data.Parent = part
+        part:SetAttribute("Mid", mid)
+    elseif p.shape == "Wedge" then
+        part = Instance.new("WedgePart")
+        part.Size = size
+    else
+        part = Instance.new("Part")
+        if p.shape == "Ball" then part.Shape = Enum.PartType.Ball end
+        if p.shape == "Cylinder" then part.Shape = Enum.PartType.Cylinder end
+        part.Size = size
+    end
+    part.Name = p.name or "Part"
+    part.CFrame = cf * CFrame.new(mid)
+    part.Anchored = p.anchored ~= false
+    part.CanCollide = p.canCollide ~= false
+    part.Transparency = tonumber(p.tr or p.transparency) or 0
+    pcall(function() part.BrickColor = BrickColor.new(p.color) end)
+    pcall(function() part.Material = Enum.Material[p.material] end)
+    part.Parent = parent or folder()
+    return part
+end
+
+local function readPart(part)
+    local mid = part:GetAttribute("Mid") or Vector3.zero
+    local cf = part.CFrame * CFrame.new(-mid)
+    local x, y, z = cf:ToEulerAnglesXYZ()
+    local data = part:FindFirstChild("RoStudioMesh")
+    local shape = "Block"
+    if part:IsA("WedgePart") then shape = "Wedge"
+    elseif part:IsA("Part") and part.Shape == Enum.PartType.Ball then shape = "Ball"
+    elseif part:IsA("Part") and part.Shape == Enum.PartType.Cylinder then shape = "Cylinder" end
+    local p = {
+        name = part.Name, shape = shape,
+        anchored = part.Anchored, canCollide = part.CanCollide,
+        color = part.BrickColor.Name, material = part.Material.Name,
+    }
+    local pos = {cf.X, cf.Y, cf.Z}
+    local rot = {math.deg(x), math.deg(y), math.deg(z)}
+    local size = {part.Size.X, part.Size.Y, part.Size.Z}
+    if data then
+        p.cls, p.tr, p.pos, p.rot, p.size = "Part", part.Transparency, pos, rot, size
+        p.mesh = game:GetService("HttpService"):JSONDecode(data.Value)
+    else
+        p.transparency = part.Transparency
+        p.position, p.rotation, p.size = table.concat(pos, ","), table.concat(rot, ","), table.concat(size, ",")
+    end
+    return p
+end
+
+local extra = {}
+
+local function execute(command)
+    local a, action = command.args or {}, command.action
+    local HttpService = game:GetService("HttpService")
+    ChangeHistoryService:SetWaypoint("Sebelum RoStudio " .. action)
+    local result
+    if action == "create_part" then
+        result = "Part dibuat: " .. makePart(a).Name
+    elseif action == "batch" or action == "create_model" then
+        local parent = folder()
+        if action == "create_model" then
+            parent = Instance.new("Model"); parent.Name = a.name; parent.Parent = folder()
+        end
+        for _, p in a.parts do makePart(p, parent) end
+        result = #a.parts .. " part dibuat"
+    elseif action == "get_scene" then
+        local parts = {}
+        for _, d in folder():GetDescendants() do
+            if d:IsA("BasePart") then table.insert(parts, readPart(d)) end
+        end
+        local scene = table.clone(extra)
+        scene.parts = #parts > 0 and parts or nil
+        result = HttpService:JSONEncode(scene)
+    elseif action == "load_saved_scene" then
+        -- bangun dulu di folder sementara supaya scene lama aman kalau gagal
+        local temp = Instance.new("Folder"); temp.Name = "RoStudio"
+        for _, p in a.scene.parts or {} do makePart(p, temp) end
+        folder():Destroy()
+        temp.Parent = workspace
+        extra = table.clone(a.scene); extra.parts = nil
+        result = "Scene dimuat"
+    elseif action == "delete_part" then
+        local part = folder():FindFirstChild(a.name, true)
+        assert(part, "Part tidak ditemukan: " .. tostring(a.name))
+        part:Destroy()
+        result = "Dihapus: " .. a.name
+    elseif action == "clear_scene" then
+        folder():Destroy()
+        result = "Scene dikosongkan"
+    else
+        error("Action tidak didukung: " .. tostring(action))
+    end
+    ChangeHistoryService:SetWaypoint("RoStudio " .. action)
+    return result
 end
 
 local function startPolling()
