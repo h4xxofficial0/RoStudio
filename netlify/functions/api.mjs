@@ -79,10 +79,12 @@ function decrypt(encObj) {
 
 async function session(req, pathToken = "") {
   const token = pathToken || bearer(req);
-  if (!token) throw new Error("Bearer token diperlukan.");
-  const s = await store().get(`mcp:${token}`, { type: "json" });
-  if (!s || s.revoked) throw new Error("Token tidak valid atau sudah dicabut.");
-  if (pathToken && s.tunnel !== true) throw new Error("Tunnel mati. Tekan Start Tunnel di aplikasi RoStudio.");
+  if (!token) throw httpErr(401, "Bearer token diperlukan.");
+  const oat = token.startsWith("oat_") ? await store().get(`oat:${token}`, { type: "json" }) : null;
+  const key = oat && oat.exp > Date.now() ? oat.connectCode : token;
+  const s = await store().get(`mcp:${key}`, { type: "json" });
+  if (!s || s.revoked) throw httpErr(401, "Token tidak valid atau sudah dicabut.");
+  if ((pathToken || oat) && s.tunnel !== true) throw new Error("Tunnel mati. Tekan Start Tunnel di aplikasi RoStudio.");
   return { token, data: s };
 }
 
@@ -2023,6 +2025,88 @@ main{width:min(560px,90%);padding:28px 0}h1{margin:0;font-size:30px}.on{color:#3
 <body><main><h1>RoStudio <span class="on">&#9679; online</span></h1><div class="g"><div class="c"><b>${h.tools.length}</b>tool MCP</div><div class="c"><b>${MAX_TRI}</b>segitiga mesh maks</div></div><div class="t">${h.tools.map((t) => `<span>${t}</span>`).join("")}</div></main></body></html>`;
 
 // ============================================================
+// OAUTH 2.1 (PKCE + Dynamic Client Registration) untuk connector Claude
+// ============================================================
+const OA_REDIRECTS = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"];
+const s256 = (v) => createHash("sha256").update(v).digest("base64url");
+const oaErr = (error, status = 400) => json({ error }, status, { "cache-control": "no-store" });
+const esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+async function oaForm(req) { return new URLSearchParams((await req.text()).slice(0, 8192)); }
+
+function oaPage(p, msg = "") {
+  const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type"]
+    .map((k) => `<input type="hidden" name="${k}" value="${esc(p.get(k) || "")}">`).join("");
+  return new Response(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>RoStudio</title>
+<body style="font:16px sans-serif;background:#0b0e1a;color:#fff;padding:24px;max-width:420px;margin:auto">
+<h2>Hubungkan Claude ke RoStudio</h2><p>Claude (claude.ai) akan bisa mengubah place kamu. Tempel Connect Code dari app.</p><p style="color:#ff8a8a">${esc(msg)}</p>
+<form method="post">${hidden}<input name="connect_code" type="password" required style="width:100%;padding:12px;box-sizing:border-box">
+<button style="width:100%;padding:12px;margin-top:12px">Izinkan</button></form>`,
+    { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY" } });
+}
+
+async function oaIssue(connectCode, clientId) {
+  const access = "oat_" + rand(32), refresh = "ort_" + rand(32);
+  await store().setJSON(`oat:${access}`, { connectCode, exp: Date.now() + 3600e3 });
+  await store().setJSON(`ort:${refresh}`, { connectCode, clientId });
+  return json({ access_token: access, token_type: "Bearer", expires_in: 3600, refresh_token: refresh }, 200, { "cache-control": "no-store" });
+}
+
+async function oauth(req, url) {
+  const p = url.pathname, o = url.origin;
+  if (p.startsWith("/.well-known/oauth-protected-resource"))
+    return json({ resource: `${o}/api/mcp`, authorization_servers: [o] });
+  if (p.startsWith("/.well-known/oauth-authorization-server"))
+    return json({ issuer: o, authorization_endpoint: `${o}/oauth/authorize`, token_endpoint: `${o}/oauth/token`,
+      registration_endpoint: `${o}/oauth/register`, response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none"] });
+
+  if (p === "/oauth/register" && req.method === "POST") {
+    await rateLimit(req, "oareg", 30, 3600 * 1000);
+    const b = await body(req, 8192), uris = b.redirect_uris;
+    if (!Array.isArray(uris) || !uris.length || !uris.every((u) => OA_REDIRECTS.includes(u))) return oaErr("invalid_redirect_uri");
+    const id = rand(16);
+    await store().setJSON(`ocl:${id}`, { uris });
+    return json({ client_id: id, redirect_uris: uris, token_endpoint_auth_method: "none" }, 201);
+  }
+
+  if (p === "/oauth/authorize") {
+    const q = req.method === "POST" ? await oaForm(req) : url.searchParams;
+    const client = await store().get(`ocl:${q.get("client_id")}`, { type: "json" });
+    const redirect = q.get("redirect_uri");
+    if (!client || !client.uris.includes(redirect) || q.get("response_type") !== "code" ||
+        q.get("code_challenge_method") !== "S256" || !q.get("code_challenge")) return oaErr("invalid_request");
+    if (req.method !== "POST") return oaPage(q);
+    await rateLimit(req, "oaauth", 10, 600 * 1000);
+    const connectCode = String(q.get("connect_code") || "").trim();
+    const s = await store().get(`mcp:${connectCode}`, { type: "json" });
+    if (!s || s.revoked) return oaPage(q, "Connect Code salah atau sudah dicabut.");
+    const code = rand(32);
+    await store().setJSON(`oac:${code}`, { connectCode, clientId: q.get("client_id"), redirect, challenge: q.get("code_challenge"), exp: Date.now() + 300e3 });
+    const to = new URL(redirect);
+    to.searchParams.set("code", code);
+    if (q.get("state")) to.searchParams.set("state", q.get("state"));
+    return new Response(null, { status: 302, headers: { location: to.href } });
+  }
+
+  if (p === "/oauth/token" && req.method === "POST") {
+    const f = await oaForm(req), grant = f.get("grant_type");
+    const key = grant === "authorization_code" ? `oac:${f.get("code")}` : grant === "refresh_token" ? `ort:${f.get("refresh_token")}` : "";
+    if (!key) return oaErr("unsupported_grant_type");
+    const d = await store().get(key, { type: "json" });
+    if (!d || d.clientId !== f.get("client_id")) return oaErr("invalid_grant");
+    await store().delete(key);
+    if (grant === "authorization_code" && (d.exp < Date.now() || d.redirect !== f.get("redirect_uri") ||
+        s256(f.get("code_verifier") || "") !== d.challenge)) return oaErr("invalid_grant");
+    const s = await store().get(`mcp:${d.connectCode}`, { type: "json" });
+    if (!s || s.revoked) return oaErr("invalid_grant");
+    return oaIssue(d.connectCode, d.clientId);
+  }
+  return json({ error: "Route tidak ditemukan." }, 404);
+}
+
+// ============================================================
 // ROUTER
 // ============================================================
 export default async (req) => {
@@ -2032,9 +2116,11 @@ export default async (req) => {
   let pathToken = "";
   const pm = url.pathname.match(/\/mcp\/([^/]+)\/?$/);
   if (pm) { route = "/mcp"; try { pathToken = decodeURIComponent(pm[1]); } catch { pathToken = pm[1]; } }
+  if (/\/api\/mcp\/?$/.test(url.pathname)) route = "/mcp";
   if (!route) route = "/health";
 
   try {
+    if (/^\/(\.well-known\/oauth-|oauth\/)/.test(url.pathname)) return await oauth(req, url);
     if (route === "/health" && req.method === "GET" && (req.headers.get("accept") || "").includes("text/html"))
       return new Response(page({ tools: toolList().map((x) => x.name) }), { headers: { "content-type": "text/html; charset=utf-8" } });
     if (route === "/health" && req.method === "GET") return json({ status: "online", server: "RoStudio Netlify MCP", version: VERSION, tools: toolList().map((x) => x.name) });
@@ -2198,7 +2284,10 @@ export default async (req) => {
       return json({ ok: true });
     }
     return json({ error: "Route tidak ditemukan." }, 404);
-  } catch (e) { return json({ error: e.message || String(e) }, e.status || 400); }
+  } catch (e) {
+    const h = route === "/mcp" && e.status === 401 ? { "www-authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"` } : {};
+    return json({ error: e.message || String(e) }, e.status || 400, h);
+  }
 };
 // ===== TOOL ALA RUSTUDIO =====
 // Tempel seluruh isi file ini di PALING BAWAH api.mjs. Tidak perlu ubah baris lain.
